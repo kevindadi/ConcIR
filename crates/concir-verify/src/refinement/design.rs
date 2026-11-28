@@ -18,7 +18,7 @@
 //!    `contract_satisfied`):**
 //!    Verifies `BugKind::default_suite()` + any contract properties/preserved goals.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use unipn::analysis::obligations::BugKind;
@@ -27,8 +27,6 @@ use unipn::analysis::refinement::check_stuttering_refinement;
 use concir_ir::ast::Program;
 use crate::contract::{ContractSpec, PropertySpec};
 use crate::model_check::{verify_program, EngineKind};
-use concir_ir::fqn;
-use concir_engine::hln::UnipnEngine;
 use crate::req_check::{explore_req, ReqProgram};
 use concir_sem::ids::ThreadId;
 use concir_sem::outcome::{AnalysisBounds, Outcome, Phase};
@@ -261,7 +259,11 @@ pub fn verify_design_refinement(
     let bfs = concir_engine::graph::explore_system(
         &engine,
         &bounds,
-        concir_engine::graph::ExploreOptions { stop_on_boundary_limit: false },
+        &concir_engine::graph::ExploreOptions {
+            stop_on_boundary_limit: false,
+            enable_por: false,
+            por_visibility: Default::default(),
+        },
     );
     if let Some(err) = bfs.init_error {
         let msg = match err {

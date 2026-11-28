@@ -5,7 +5,7 @@ use concir_sem::outcome::AnalysisBounds;
 use concir_sem::program;
 use concir_sem::system::TransitionSystem;
 use concir_verify::contract::ContractSpec;
-use concir_verify::model_check::{verify_program, EngineKind};
+use concir_verify::model_check::{verify_program_with_por, EngineKind};
 use concir_verify::req_check::{check_req_program, ReqProgram};
 
 use super::{flag_value, outcome_exit, parse_contract, parse_program, read, versioned, EXIT_FAIL, EXIT_INVALID, EXIT_UNKNOWN, EXIT_UNSUPPORTED, EXIT_USAGE};
@@ -42,13 +42,16 @@ pub fn run_run(args: &[String]) {
 
 pub fn run_explore(args: &[String]) {
     let path = args.get(2).unwrap_or_else(|| super::usage());
-    let spec = parse_contract(args.get(3));
-    let engine = match args.get(4).map(String::as_str) {
-        Some("interp") => EngineKind::Interpreter,
-        _ => EngineKind::Petri,
+    let contract_arg = args.get(3).filter(|a| !a.starts_with("--"));
+    let spec = parse_contract(contract_arg);
+    let enable_por = !args.iter().any(|a| a == "--no-por");
+    let engine = if args.iter().any(|a| a == "interp") {
+        EngineKind::Interpreter
+    } else {
+        EngineKind::Petri
     };
     let program = parse_program(path);
-    let report = verify_program(&program, &spec, engine);
+    let report = verify_program_with_por(&program, &spec, engine, enable_por);
     println!(
         "{}",
         serde_json::to_string_pretty(&versioned(serde_json::to_value(&report).expect("serialize")))

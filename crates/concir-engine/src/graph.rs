@@ -7,6 +7,8 @@ use concir_sem::outcome::{
 };
 use concir_sem::system::{Step, TransitionSystem};
 
+use crate::por::{select_por_steps, PorVisibility};
+
 /// Explored state-transition graph indexed by normalized canonical state key.
 #[derive(Debug, Clone)]
 pub struct StateGraph<S> {
@@ -20,11 +22,15 @@ pub struct StateGraph<S> {
 }
 
 /// Options controlling bounded graph exploration.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ExploreOptions {
     /// Stop immediately when `boundary_events.len() > bounds.max_boundary_events`
     /// (matches lightweight `explore()` behavior).
     pub stop_on_boundary_limit: bool,
+    /// Enable Ample-Set Partial-Order Reduction on strictly thread-local invisible steps.
+    pub enable_por: bool,
+    /// Visibility summary for contract predicates & milestones when POR is enabled.
+    pub por_visibility: PorVisibility,
 }
 
 /// Full result of exploring a [`TransitionSystem`] under `bounds`.
@@ -44,7 +50,7 @@ pub struct ExploreOutcome<S> {
 pub fn explore_system<S: TransitionSystem>(
     system: &S,
     bounds: &AnalysisBounds,
-    opts: ExploreOptions,
+    opts: &ExploreOptions,
 ) -> ExploreOutcome<S::State> {
     let mut graph = StateGraph {
         states: Vec::new(),
@@ -124,7 +130,13 @@ pub fn explore_system<S: TransitionSystem>(
                         boundary_events.push(b.clone());
                     }
                 }
-                for Step { label, state: succ } in enabled.steps {
+                let selected_indices: Vec<usize> = if opts.enable_por {
+                    select_por_steps(system, &enabled.steps, &opts.por_visibility, &graph.index)
+                } else {
+                    (0..enabled.steps.len()).collect()
+                };
+                for step_idx in selected_indices {
+                    let Step { label, state: succ } = enabled.steps[step_idx].clone();
                     transitions_explored += 1;
                     let key = system.state_key(&succ);
                     if let Some(&target) = graph.index.get(&key) {

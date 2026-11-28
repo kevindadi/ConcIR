@@ -8,3 +8,6 @@ concir-ir.workspace = true
 concir-sem.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

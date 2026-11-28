@@ -11,4 +11,6 @@ concir-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unipn.workspace = true
-unipn-transfer.workspace = true
+
+[lints]
+workspace = true

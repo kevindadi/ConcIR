@@ -394,7 +394,11 @@ fn lower_op(l: &mut Lowerer, ctx: &BodyCtx, s: &ast::Stmt) -> BackendResult<SemO
                 expr: ctx.expr(expr, &at)?,
             }
         }
-        ast::Op::AtomicLoad { resource, dst } => {
+        ast::Op::AtomicLoad {
+            resource,
+            dst,
+            ordering,
+        } => {
             let r = ctx.resource(resource, &at)?;
             if ctx.resource_kinds.get(&r) != Some(&ResKind::Atomic) {
                 return Err(BackendError::invalid(
@@ -403,12 +407,25 @@ fn lower_op(l: &mut Lowerer, ctx: &BodyCtx, s: &ast::Stmt) -> BackendResult<SemO
                 )
                 .at(&at));
             }
+            let ord = ordering.unwrap_or(ast::MemoryOrdering::SeqCst);
+            if matches!(ord, ast::MemoryOrdering::Release | ast::MemoryOrdering::AcqRel) {
+                return Err(BackendError::invalid(
+                    "E310",
+                    format!("atomic_load does not support {:?} ordering", ord),
+                )
+                .at(&at));
+            }
             SemOp::AtomicLoad {
                 resource: r,
                 dst: ctx.writable_slot(dst, &at)?,
+                ordering: ord,
             }
         }
-        ast::Op::AtomicStore { resource, value } => {
+        ast::Op::AtomicStore {
+            resource,
+            value,
+            ordering,
+        } => {
             let r = ctx.resource(resource, &at)?;
             if ctx.resource_kinds.get(&r) != Some(&ResKind::Atomic) {
                 return Err(BackendError::invalid(
@@ -417,9 +434,18 @@ fn lower_op(l: &mut Lowerer, ctx: &BodyCtx, s: &ast::Stmt) -> BackendResult<SemO
                 )
                 .at(&at));
             }
+            let ord = ordering.unwrap_or(ast::MemoryOrdering::SeqCst);
+            if matches!(ord, ast::MemoryOrdering::Acquire | ast::MemoryOrdering::AcqRel) {
+                return Err(BackendError::invalid(
+                    "E310",
+                    format!("atomic_store does not support {:?} ordering", ord),
+                )
+                .at(&at));
+            }
             SemOp::AtomicStore {
                 resource: r,
                 value: ctx.expr(value, &at)?,
+                ordering: ord,
             }
         }
         ast::Op::AtomicCas {
@@ -427,6 +453,7 @@ fn lower_op(l: &mut Lowerer, ctx: &BodyCtx, s: &ast::Stmt) -> BackendResult<SemO
             expected,
             desired,
             dst,
+            ordering,
         } => {
             let r = ctx.resource(resource, &at)?;
             if ctx.resource_kinds.get(&r) != Some(&ResKind::Atomic) {
@@ -436,11 +463,13 @@ fn lower_op(l: &mut Lowerer, ctx: &BodyCtx, s: &ast::Stmt) -> BackendResult<SemO
                 )
                 .at(&at));
             }
+            let ord = ordering.unwrap_or(ast::MemoryOrdering::SeqCst);
             SemOp::AtomicCas {
                 resource: r,
                 expected: ctx.expr(expected, &at)?,
                 desired: ctx.expr(desired, &at)?,
                 dst: ctx.writable_slot(dst, &at)?,
+                ordering: ord,
             }
         }
         ast::Op::MutexLock { resource } => {

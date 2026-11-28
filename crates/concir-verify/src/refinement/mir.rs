@@ -23,7 +23,6 @@ use concir_codegen::CodegenMap;
 use crate::contract::{ContractSpec, PredicateSpec, PreservedSpec};
 use crate::model_check::explore;
 use concir_ir::fqn;
-use concir_engine::hln::UnipnEngine;
 use concir_engine::hln::{HlnState as NetState, RwState};
 use concir_sem::ids::ResourceId;
 use concir_sem::outcome::{AnalysisBounds, Phase};

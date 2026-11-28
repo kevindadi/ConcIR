@@ -1,25 +1,21 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::Hash;
+use std::collections::{BTreeSet, HashSet};
 
-use serde::{Deserialize, Serialize};
 use unipn::analysis::obligations::{check_obligations_graph, BugKind, ObligationStateView};
 use unipn::net::PlaceId;
 
-use concir_engine::graph::{explore_system, ExploreOptions, StateGraph};
+use concir_engine::graph::StateGraph;
 use concir_ir::fqn;
 use concir_sem::ids::{FunctionId, ResourceId, ThreadId};
 use concir_sem::outcome::{
-    BackendError, BoundaryEvent, Invalid, Outcome, StepLabel, Unsupported,
+    Outcome, StepLabel,
 };
 use concir_sem::program::{ResKind, SemOp, SemProgram};
 use concir_sem::system::{
-    BlockedRecord, BlockKind, DoomState, DoomThread, InstanceState, Predicate, Step,
+    BlockKind, Predicate,
     TransitionSystem,
 };
 
-pub use crate::contract;
-pub use crate::contract::patterns;
-use crate::contract::{ContractError, ContractSpec, Preserved, Property, VerificationContract};
+use crate::contract::Property;
 
 use super::diagnostics::{cir_ref, doom_hints, doom_view, render_step_label};
 use super::{DiagnosticRecord, PropertyResult};
@@ -630,6 +626,72 @@ impl<S: TransitionSystem> ObligationStateView for GraphObligationView<'_, S> {
                         return Some(fqn::fqn(self.program.module_name(res.module), &res.name));
                     }
                 }
+            }
+        }
+        None
+    }
+
+    fn weak_ordering_hazard_detail(&self, state_idx: usize) -> Option<String> {
+        use concir_ir::ast::MemoryOrdering;
+        // Collect per-atomic accesses across distinct functions/threads in the program,
+        // and check if any atomic is currently accessed with Relaxed ordering in this state
+        // while a non-SeqCst/Release-Acquire cross-thread handoff or shared Var exists.
+        let has_shared_var = self
+            .program
+            .resources()
+            .iter()
+            .any(|r| r.kind == ResKind::Var);
+        let state = &self.graph.states[state_idx];
+        let insts = self.system.instances(state);
+        for inst in &insts {
+            if inst.status == "finished" {
+                continue;
+            }
+            let Some(sid) = inst.sid else { continue };
+            let Some(stmt) = self.program.function(inst.function).body.get(sid) else {
+                continue;
+            };
+            let (atomic_res, is_write, ord) = match &stmt.op {
+                SemOp::AtomicLoad { resource, ordering, .. } => (*resource, false, *ordering),
+                SemOp::AtomicStore { resource, ordering, .. } => (*resource, true, *ordering),
+                SemOp::AtomicCas { resource, ordering, .. } => (*resource, true, *ordering),
+                _ => continue,
+            };
+            if ord != MemoryOrdering::Relaxed {
+                continue;
+            }
+            // Check whether another function accesses this same atomic (cross-thread handoff hazard).
+            let mut cross_func_reader = false;
+            let mut cross_func_writer = false;
+            for f in self.program.functions() {
+                if f.id == inst.function {
+                    continue;
+                }
+                for st in &f.body {
+                    match &st.op {
+                        SemOp::AtomicLoad { resource, .. } if *resource == atomic_res => {
+                            cross_func_reader = true;
+                        }
+                        SemOp::AtomicStore { resource, .. } | SemOp::AtomicCas { resource, .. }
+                            if *resource == atomic_res =>
+                        {
+                            cross_func_writer = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let cross_thread_conflict = if is_write {
+                cross_func_reader || cross_func_writer
+            } else {
+                cross_func_writer
+            };
+            if cross_thread_conflict && (has_shared_var || cross_func_writer) {
+                let res = self.program.resource(atomic_res);
+                let r_fqn = fqn::fqn(self.program.module_name(res.module), &res.name);
+                return Some(format!(
+                    "atomic '{r_fqn}' accessed with Relaxed ordering across threads; use Release/Acquire or SeqCst"
+                ));
             }
         }
         None

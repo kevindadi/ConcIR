@@ -1,25 +1,17 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::Hash;
+use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
-use unipn::analysis::obligations::{check_obligations_graph, BugKind, ObligationStateView};
-use unipn::net::PlaceId;
 
-use concir_engine::graph::{explore_system, ExploreOptions, StateGraph};
-use concir_ir::fqn;
-use concir_sem::ids::{FunctionId, ResourceId, ThreadId};
+use concir_engine::graph::StateGraph;
+use concir_sem::ids::FunctionId;
 use concir_sem::outcome::{
-    BackendError, BoundaryEvent, Invalid, Outcome, StepLabel, Unsupported,
+    BoundaryEvent, Invalid, Outcome, StepLabel, Unsupported,
 };
-use concir_sem::program::{ResKind, SemOp, SemProgram};
+use concir_sem::program::SemProgram;
 use concir_sem::system::{
-    BlockedRecord, BlockKind, DoomState, DoomThread, InstanceState, Predicate, Step,
+    DoomState, DoomThread,
     TransitionSystem,
 };
 
-pub use crate::contract;
-pub use crate::contract::patterns;
-use crate::contract::{ContractError, ContractSpec, Preserved, Property, VerificationContract};
 
 use super::{CirStatementRef, DiagnosticRecord, VerificationReport};
 

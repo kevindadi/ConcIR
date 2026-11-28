@@ -4,22 +4,16 @@ mod strategies;
 pub use replay::{replay_artifact, reports_match, ReplayResult};
 pub use strategies::run_search;
 
-use std::collections::{BTreeMap, VecDeque};
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 use concir_ir::ast::Program;
 use concir_verify::contract::ContractSpec;
-use concir_verify::model_check::{verify_program, EngineKind, VerificationReport};
+use concir_verify::model_check::VerificationReport;
 use concir_sem::outcome::{AnalysisBounds, Outcome};
-use concir_ir::validate;
 
-use crate::candidates::{
-    CandidateProvider, LockOrderCompositeEnumerator, LockOrderEnumerator, NodeHistory,
-    RepairContext,
-};
-use crate::patch::{self, function_hash, CirPatch, PatchChange, SourceRelation};
+use crate::patch::{CirPatch, PatchChange, SourceRelation};
 use crate::RepairOutcome;
 
 

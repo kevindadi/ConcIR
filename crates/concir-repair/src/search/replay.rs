@@ -1,24 +1,18 @@
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use concir_ir::ast::Program;
-use concir_verify::contract::ContractSpec;
 use concir_verify::model_check::{verify_program, EngineKind, VerificationReport};
 use concir_sem::outcome::{AnalysisBounds, Outcome};
 use concir_ir::validate;
 
-use crate::candidates::{
-    CandidateProvider, LockOrderCompositeEnumerator, LockOrderEnumerator, NodeHistory,
-    RepairContext,
-};
-use crate::patch::{self, function_hash, CirPatch, PatchChange, SourceRelation};
+use crate::patch::{self, CirPatch};
 use crate::RepairOutcome;
 
 
 use super::{node_is_expandable, AppliedEdit, NodeReport, RepairStrategy, SearchArtifact, TerminalFacts};
-use super::{program_fingerprint, source_identity};
+use super::program_fingerprint;
 
 fn validate_attempts(
     artifact: &SearchArtifact,

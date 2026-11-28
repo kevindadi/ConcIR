@@ -7,11 +7,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use concir_ir::ast::{BaseType, ComplexBaseType};
-use concir_ir::expr::{BinOp, CmpOp, Lit};
-use concir_sem::eval::LExpr;
-use concir_sem::ids::{ModuleId, ResourceId, SlotRef};
+use concir_ir::expr::Lit;
+use concir_sem::ids::ModuleId;
 use concir_sem::program::{ResKind, SemOp, SemProgram};
-use concir_sem::value::Value;
 
 
 const TRACE_RUNTIME: &str = include_str!("../templates/cir_trace.rs");

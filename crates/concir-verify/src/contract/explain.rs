@@ -5,16 +5,10 @@
 use serde::{Deserialize, Serialize};
 use unipn::analysis::obligations::BugKind;
 use unipn::analysis::temporal::{
-    explain_ctl, explain_ltl, CtlFormula, FairnessConstraint, LtlFormula,
+    explain_ctl, explain_ltl,
 };
 
-use super::patterns::{CompiledPattern, ConstraintPattern};
 
-use concir_ir::expr::CmpOp;
-use concir_sem::ids::{FunctionId, ResourceId};
-use concir_sem::program::{ResKind, SemProgram};
-use concir_sem::system::Predicate;
-use concir_sem::value::{from_json, Value};
 
 use super::spec::*;
 

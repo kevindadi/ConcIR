@@ -2,13 +2,12 @@
 //! the allowed patch scope. A contract is built from data and is never
 //! modified by a candidate patch.
 
-use serde::{Deserialize, Serialize};
 use unipn::analysis::obligations::BugKind;
 use unipn::analysis::temporal::{
     explain_ctl, explain_ltl, CtlFormula, FairnessConstraint, LtlFormula,
 };
 
-use super::patterns::{CompiledPattern, ConstraintPattern};
+use super::patterns::CompiledPattern;
 
 use concir_ir::expr::CmpOp;
 use concir_sem::ids::{FunctionId, ResourceId};

@@ -9,3 +9,6 @@ concir-sem.workspace = true
 concir-verify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use serde::Serialize;
 use unipn::analysis::temporal::{
     check_ctl_graph, check_ltl_graph, explain_ctl, explain_ltl, CtlFormula, FairnessConstraint,
     LtlFormula,

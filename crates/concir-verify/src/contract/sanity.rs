@@ -97,6 +97,7 @@ fn is_valid_health_check(k: &str) -> bool {
             | "resource_leak"
             | "double_lock"
             | "data_race"
+            | "weak_ordering_hazard"
     )
 }
 
@@ -1134,7 +1135,6 @@ pub fn validate_contract_value(
         }
     }
 
-    let mut checked_preserved = 0usize;
     let empty_pres = Vec::new();
     let pres_list: &Vec<Value> = match obj.get("preserved") {
         None => &empty_pres,
@@ -1151,7 +1151,7 @@ pub fn validate_contract_value(
             }
         },
     };
-    checked_preserved = pres_list.len();
+    let checked_preserved = pres_list.len();
     for (idx, pr) in pres_list.iter().enumerate() {
         let Some(pr_obj) = pr.as_object() else {
             issues.push(SanityIssue::error(

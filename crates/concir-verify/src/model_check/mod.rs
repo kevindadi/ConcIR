@@ -1,23 +1,18 @@
 mod diagnostics;
 mod properties;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 
 use serde::{Deserialize, Serialize};
-use unipn::analysis::obligations::{check_obligations_graph, BugKind, ObligationStateView};
-use unipn::net::PlaceId;
 
-use concir_engine::graph::{explore_system, ExploreOptions, StateGraph};
-use concir_ir::fqn;
-use concir_sem::ids::{FunctionId, ResourceId, ThreadId};
+use concir_engine::graph::{explore_system, ExploreOptions};
+use concir_engine::por::PorVisibility;
 use concir_sem::outcome::{
     BackendError, BoundaryEvent, Invalid, Outcome, StepLabel, Unsupported,
 };
-use concir_sem::program::{ResKind, SemOp, SemProgram};
+use concir_sem::program::SemProgram;
 use concir_sem::system::{
-    BlockedRecord, BlockKind, DoomState, DoomThread, InstanceState, Predicate, Step,
-    TransitionSystem,
+    BlockedRecord, DoomState, InstanceState, Predicate, TransitionSystem,
 };
 
 pub use crate::contract;
@@ -132,7 +127,12 @@ pub fn explore<S: TransitionSystem>(
     system: &S,
     bounds: &concir_sem::outcome::AnalysisBounds,
 ) -> Reachability<S::State> {
-    let out = explore_system(system, bounds, ExploreOptions { stop_on_boundary_limit: true });
+    let opts = ExploreOptions {
+        stop_on_boundary_limit: true,
+        enable_por: false,
+        por_visibility: PorVisibility::default(),
+    };
+    let out = explore_system(system, bounds, &opts);
     Reachability {
         states: out.graph.states,
         edges: out.graph.edges,
@@ -143,15 +143,102 @@ pub fn explore<S: TransitionSystem>(
     }
 }
 
+fn ltl_uses_next(f: &unipn::analysis::temporal::LtlFormula<Predicate>) -> bool {
+    use unipn::analysis::temporal::LtlFormula;
+    match f {
+        LtlFormula::Next { .. } => true,
+        LtlFormula::True | LtlFormula::False | LtlFormula::Atom { .. } => false,
+        LtlFormula::Not { arg }
+        | LtlFormula::Eventually { arg }
+        | LtlFormula::Always { arg } => ltl_uses_next(arg),
+        LtlFormula::And { args } | LtlFormula::Or { args } => args.iter().any(ltl_uses_next),
+        LtlFormula::Implies { lhs, rhs }
+        | LtlFormula::Until { lhs, rhs }
+        | LtlFormula::Release { lhs, rhs } => ltl_uses_next(lhs) || ltl_uses_next(rhs),
+    }
+}
+
+fn ctl_uses_next(f: &unipn::analysis::temporal::CtlFormula<Predicate>) -> bool {
+    use unipn::analysis::temporal::CtlFormula;
+    match f {
+        CtlFormula::Ex { .. } | CtlFormula::Ax { .. } => true,
+        CtlFormula::True | CtlFormula::False | CtlFormula::Atom { .. } => false,
+        CtlFormula::Not { arg }
+        | CtlFormula::Ef { arg }
+        | CtlFormula::Af { arg }
+        | CtlFormula::Eg { arg }
+        | CtlFormula::Ag { arg } => ctl_uses_next(arg),
+        CtlFormula::And { args } | CtlFormula::Or { args } => args.iter().any(ctl_uses_next),
+        CtlFormula::Implies { lhs, rhs }
+        | CtlFormula::Eu { lhs, rhs }
+        | CtlFormula::Au { lhs, rhs } => ctl_uses_next(lhs) || ctl_uses_next(rhs),
+    }
+}
+
+fn collect_pred_visibility(p: &Predicate, vis: &mut PorVisibility) {
+    match p {
+        Predicate::FunctionCompleted { func }
+        | Predicate::FunctionCompletedAtLeast { func, .. } => {
+            vis.visible_functions.insert(*func);
+        }
+        Predicate::ScopeCompleted { func, sid }
+        | Predicate::StatementReached { func, sid } => {
+            vis.visible_sids.insert((*func, *sid));
+        }
+        Predicate::MilestoneReached { milestone, sites } => {
+            vis.visible_milestones.insert(milestone.clone());
+            for &(func, sid) in sites {
+                vis.visible_sids.insert((func, sid));
+            }
+        }
+        Predicate::Not(inner) => collect_pred_visibility(inner, vis),
+        Predicate::And(ps) | Predicate::Or(ps) => {
+            for sub in ps {
+                collect_pred_visibility(sub, vis);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn por_options_for_contract(contract: &VerificationContract, allow_por: bool) -> ExploreOptions {
+    let uses_next = contract.properties.iter().any(|p| match &p.property {
+        Property::Ctl { formula, .. } => ctl_uses_next(formula),
+        Property::Ltl { formula, .. } | Property::PatternLtl { formula, .. } => {
+            ltl_uses_next(formula)
+        }
+        _ => false,
+    });
+    let mut vis = PorVisibility::default();
+    for pred in contract.predicates() {
+        collect_pred_visibility(pred, &mut vis);
+    }
+    ExploreOptions {
+        stop_on_boundary_limit: false,
+        enable_por: allow_por && !uses_next,
+        por_visibility: vis,
+    }
+}
+
 /// Verify a program against a fixed contract with the given engine.
 pub fn verify<S: TransitionSystem>(
     system: &S,
     contract: &VerificationContract,
 ) -> VerificationReport {
+    verify_with_por(system, contract, true)
+}
+
+/// Verify a program against a fixed contract with configurable Partial-Order Reduction.
+pub fn verify_with_por<S: TransitionSystem>(
+    system: &S,
+    contract: &VerificationContract,
+    enable_por: bool,
+) -> VerificationReport {
     let bounds = &contract.bounds;
     let program = system.program();
+    let opts = por_options_for_contract(contract, enable_por);
 
-    let out = explore_system(system, bounds, ExploreOptions { stop_on_boundary_limit: false });
+    let out = explore_system(system, bounds, &opts);
     if let Some(err) = out.init_error {
         let outcome = match err {
             BackendError::Unsupported(_) => Outcome::Unsupported,
@@ -387,6 +474,15 @@ pub fn verify_program(
     spec: &ContractSpec,
     engine: EngineKind,
 ) -> VerificationReport {
+    verify_program_with_por(program, spec, engine, true)
+}
+
+pub fn verify_program_with_por(
+    program: &concir_ir::ast::Program,
+    spec: &ContractSpec,
+    engine: EngineKind,
+    enable_por: bool,
+) -> VerificationReport {
     let owned;
     let program = if program.has_structured_bodies() {
         let mut lowered = program.clone();
@@ -486,12 +582,145 @@ pub fn verify_program(
         EngineKind::Interpreter => {
             let e =
                 concir_engine::interp::Interpreter::with_monitor(&sem, contract.bounds.clone(), monitor);
-            verify(&e, &contract)
+            verify_with_por(&e, &contract, enable_por)
         }
         EngineKind::Petri => {
             let e = concir_engine::hln::UnipnEngine::with_monitor(&sem, contract.bounds.clone(), monitor);
-            verify(&e, &contract)
+            verify_with_por(&e, &contract, enable_por)
         }
     };
     finish_meta(report)
+}
+
+#[cfg(test)]
+mod step2_tests {
+    use super::*;
+
+    #[test]
+    fn por_reduces_local_interleavings_while_preserving_verdict() {
+        let prog_json = r#"{
+            "program": "por_local_bench",
+            "version": "4.0.0",
+            "entry": "main::main",
+            "modules": [{
+                "name": "main",
+                "resources": [
+                    {"name": "m", "kind": "sync", "type": "Mutex", "mode": "Sync"},
+                    {"name": "c", "kind": "var", "type": "Var", "base": {"Int": [0, 4]}, "init": 0}
+                ],
+                "protection": [{"var": "c", "lock": "m"}],
+                "functions": [
+                    {
+                        "name": "worker",
+                        "kind": "normal",
+                        "locals": [{"name": "tmp", "type": "Int", "init": 0}],
+                        "body": [
+                            {"sid": "s1", "kind": "assign_local", "target": "tmp", "expr": "1"},
+                            {"sid": "s2", "kind": "assign_local", "target": "tmp", "expr": "tmp + 1"},
+                            {"sid": "s3", "kind": "assign_local", "target": "tmp", "expr": "tmp + 1"},
+                            {"sid": "s4", "kind": "mutex_lock", "resource": "m"},
+                            {"sid": "s5", "kind": "write_shared", "resource": "c", "expr": "c + 1"},
+                            {"sid": "s6", "kind": "mutex_unlock", "resource": "m"},
+                            {"sid": "s7", "kind": "return"}
+                        ]
+                    },
+                    {
+                        "name": "main",
+                        "kind": "normal",
+                        "body": [
+                            {"sid": "s1", "kind": "spawn", "func": "worker", "handle": "h1"},
+                            {"sid": "s2", "kind": "spawn", "func": "worker", "handle": "h2"},
+                            {"sid": "s3", "kind": "spawn", "func": "worker", "handle": "h3"},
+                            {"sid": "s4", "kind": "join", "handle": "h1"},
+                            {"sid": "s5", "kind": "join", "handle": "h2"},
+                            {"sid": "s6", "kind": "join", "handle": "h3"},
+                            {"sid": "s7", "kind": "return"}
+                        ]
+                    }
+                ]
+            }]
+        }"#;
+        let contract_json = r#"{
+            "name": "por_bench",
+            "properties": [
+                {"id": "health", "kind": "health", "checks": ["deadlock", "data_race", "resource_leak"]},
+                {"id": "reach_c3", "kind": "reachability", "goal": {"kind": "var_eq", "resource": "c", "value": 3}}
+            ]
+        }"#;
+        let prog: concir_ir::ast::Program = serde_json::from_str(prog_json).unwrap();
+        let spec: ContractSpec = serde_json::from_str(contract_json).unwrap();
+
+        let without_por = verify_program_with_por(&prog, &spec, EngineKind::Petri, false);
+        let with_por = verify_program_with_por(&prog, &spec, EngineKind::Petri, true);
+        assert_eq!(without_por.outcome, Outcome::Pass, "{:?}", without_por.diagnostics);
+        assert_eq!(with_por.outcome, Outcome::Pass, "{:?}", with_por.diagnostics);
+        assert!(
+            with_por.states_explored < without_por.states_explored,
+            "expected POR to reduce states: with_por={} vs without_por={}",
+            with_por.states_explored,
+            without_por.states_explored
+        );
+    }
+
+    #[test]
+    fn weak_ordering_hazard_catches_relaxed_and_passes_release_acquire() {
+        let make_prog = |store_ord: &str, load_ord: &str| -> concir_ir::ast::Program {
+            let json = format!(r#"{{
+                "program": "atomic_ord",
+                "version": "4.0.0",
+                "entry": "main::main",
+                "modules": [{{
+                    "name": "main",
+                    "resources": [
+                        {{"name": "flag", "kind": "var", "type": "Atomic", "base": "Bool", "init": false}},
+                        {{"name": "data", "kind": "var", "type": "Var", "base": {{"Int": [0, 2]}}, "init": 0}}
+                    ],
+                    "functions": [
+                        {{
+                            "name": "writer",
+                            "kind": "normal",
+                            "body": [
+                                {{"sid": "s1", "kind": "atomic_store", "resource": "flag", "value": "true", "ordering": "{store_ord}"}},
+                                {{"sid": "s2", "kind": "return"}}
+                            ]
+                        }},
+                        {{
+                            "name": "reader",
+                            "kind": "normal",
+                            "locals": [{{"name": "f", "type": "Bool", "init": false}}],
+                            "body": [
+                                {{"sid": "s1", "kind": "atomic_load", "resource": "flag", "dst": "f", "ordering": "{load_ord}"}},
+                                {{"sid": "s2", "kind": "return"}}
+                            ]
+                        }},
+                        {{
+                            "name": "main",
+                            "kind": "normal",
+                            "body": [
+                                {{"sid": "s1", "kind": "spawn", "func": "writer", "handle": "h1"}},
+                                {{"sid": "s2", "kind": "spawn", "func": "reader", "handle": "h2"}},
+                                {{"sid": "s3", "kind": "join", "handle": "h1"}},
+                                {{"sid": "s4", "kind": "join", "handle": "h2"}},
+                                {{"sid": "s5", "kind": "return"}}
+                            ]
+                        }}
+                    ]
+                }}]
+            }}"#);
+            serde_json::from_str(&json).unwrap()
+        };
+        let contract: ContractSpec = serde_json::from_str(r#"{
+            "name": "ord_health",
+            "properties": [
+                {"id": "health", "kind": "health", "checks": ["deadlock", "weak_ordering_hazard"]}
+            ]
+        }"#).unwrap();
+
+        let bad = verify_program(&make_prog("Relaxed", "Relaxed"), &contract, EngineKind::Petri);
+        assert_eq!(bad.outcome, Outcome::Fail);
+        assert!(bad.diagnostics.iter().any(|d| d.message.contains("Relaxed")));
+
+        let good = verify_program(&make_prog("Release", "Acquire"), &contract, EngineKind::Petri);
+        assert_eq!(good.outcome, Outcome::Pass, "{:?}", good.diagnostics);
+    }
 }

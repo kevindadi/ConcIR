@@ -13,3 +13,6 @@ concir-repair.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unipn-transfer.workspace = true
+
+[lints]
+workspace = true

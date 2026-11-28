@@ -6,23 +6,16 @@ pub mod state;
 
 pub use state::MachineState;
 
-use concir_sem::eval::eval;
-use concir_sem::ids::{FrameId, FunctionId, HandleId, ResourceId, ScopeId, SlotRef, ThreadId};
 use concir_sem::monitor::MonitorConfig;
 use concir_sem::outcome::{
-    AnalysisBounds, BackendError, BackendResult, BoundaryEvent, BoundaryKind, Phase, StepLabel,
-    TransitionOrigin,
+    AnalysisBounds, BackendResult,
 };
-use concir_sem::program::{SemOp, SemProgram};
+use concir_sem::program::SemProgram;
 use concir_sem::system::{
-    compare_values, BlockKind, BlockedRecord, Enabled, Predicate, Step, TransitionSystem,
+    BlockedRecord, Enabled, Predicate, TransitionSystem,
 };
-use concir_sem::value::{within_type, Value};
 
-use state::{
-    BlockReason, FrameView, MutexState, PendingSend, RetAddr, RwLockState,
-    ScopeState, ThreadState, ThreadStatus,
-};
+use state::ThreadStatus;
 
 
 pub struct Interpreter<'a> {
