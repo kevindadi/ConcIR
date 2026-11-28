@@ -54,8 +54,21 @@ pub fn run_export_cvn(args: &[String]) {
 pub fn run_codegen(args: &[String]) {
     let path = args.get(2).unwrap_or_else(|| super::usage());
     let out = flag_value(args, "--out")
-        .or_else(|| args.get(3).cloned())
+        .or_else(|| {
+            args.iter()
+                .skip(3)
+                .find(|a| !a.starts_with("--") && args.get(args.iter().position(|x| x == *a).unwrap_or(0).saturating_sub(1)).map(String::as_str) != Some("--mode"))
+                .cloned()
+        })
         .unwrap_or_else(|| super::usage());
+    let mode = match flag_value(args, "--mode").as_deref() {
+        Some("mechanical") => concir_codegen::CodegenMode::Mechanical,
+        Some("anchor") | None => concir_codegen::CodegenMode::Anchor,
+        Some(other) => {
+            eprintln!("unknown codegen --mode '{other}', expected 'anchor' or 'mechanical'");
+            process::exit(EXIT_USAGE);
+        }
+    };
     let program = parse_program(path);
     let sem = match program::lower(&program) {
         Ok(s) => s,
@@ -64,7 +77,7 @@ pub fn run_codegen(args: &[String]) {
             process::exit(EXIT_INVALID);
         }
     };
-    match concir_codegen::generate(&sem) {
+    match concir_codegen::generate_with_mode(&sem, mode) {
         Ok(generated) => {
             if let Err(e) = concir_codegen::write_project(std::path::Path::new(&out), &generated) {
                 eprintln!("cannot write codegen output: {e}");

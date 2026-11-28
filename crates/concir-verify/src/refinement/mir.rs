@@ -169,6 +169,10 @@ pub struct ImplNet {
 
 // ──────────────────── Output Schema (`concir-refinement-report/1`) ────────────────────
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefinementChecks {
     pub hole_purity: bool,
@@ -176,6 +180,8 @@ pub struct RefinementChecks {
     pub deadlock_free: bool,
     pub lock_divergence_free: bool,
     pub preserved_goals: bool,
+    #[serde(default = "default_true")]
+    pub data_guards: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +368,9 @@ impl ModuleScope {
             if let Some(h) = cm.holes.iter().find(|h| h.id == hid) {
                 return h.module == self.mod_name;
             }
+            if let Some(fh) = cm.fn_holes.iter().find(|fh| fh.id == hid) {
+                return fh.module == self.mod_name;
+            }
             if let Some(th) = cm.type_holes.iter().find(|th| th.id == hid) {
                 return th.module == self.mod_name;
             }
@@ -408,6 +417,26 @@ pub fn verify_refinement_for_module(
     contract: Option<&ContractSpec>,
     codegen_map: Option<&CodegenMap>,
     module_filter: Option<&str>,
+) -> Result<RefinementReport, String> {
+    verify_refinement_with_project(
+        program,
+        impl_net,
+        contract,
+        codegen_map,
+        module_filter,
+        None,
+    )
+}
+
+/// Run branch-pruning stuttering refinement checking plus `O3_data_guard` source-level
+/// checks against `project_dir` when supplied (`--project-dir <DIR>`).
+pub fn verify_refinement_with_project(
+    program: &Program,
+    impl_net: &ImplNet,
+    contract: Option<&ContractSpec>,
+    codegen_map: Option<&CodegenMap>,
+    module_filter: Option<&str>,
+    project_dir: Option<&std::path::Path>,
 ) -> Result<RefinementReport, String> {
     let owned;
     let program = if program.has_structured_bodies() {
@@ -543,11 +572,20 @@ pub fn verify_refinement_for_module(
     let preserved_goals = preserved_violations.is_empty();
     violations.extend(preserved_violations);
 
+    // ── Check 5: O3 Data-Guard Obligations ──
+    let o3_violations = match (codegen_map, project_dir) {
+        (Some(cm), Some(dir)) => check_o3_obligations(cm, dir, module_filter),
+        _ => Vec::new(),
+    };
+    let data_guards = o3_violations.is_empty();
+    violations.extend(o3_violations);
+
     let all_pass = hole_purity
         && weak_simulation
         && deadlock_free
         && lock_divergence_free
-        && preserved_goals;
+        && preserved_goals
+        && data_guards;
 
     let outcome = if !all_pass {
         "fail"
@@ -567,11 +605,351 @@ pub fn verify_refinement_for_module(
             deadlock_free,
             lock_divergence_free,
             preserved_goals,
+            data_guards,
         },
         spec_states: spec_lts.num_states,
         impl_states: impl_lts.num_states,
         violations,
     })
+}
+
+fn strip_rust_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut in_char = false;
+    let mut line_comment = false;
+    let mut block_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if line_comment {
+            if b == b'\n' {
+                line_comment = false;
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if b == b'/' && next == Some(b'*') {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && next == Some(b'/') {
+                block_depth -= 1;
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+            if b == b'\n' {
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_char {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_char = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && next == Some(b'/') {
+            line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && next == Some(b'*') {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        } else if b == b'\'' {
+            in_char = true;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+fn contains_ident(haystack: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let ibytes = ident.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut pos = 0usize;
+    while let Some(found) = haystack[pos..].find(ident) {
+        let start = pos + found;
+        let end = start + ibytes.len();
+        let left_ok = start == 0 || !is_word(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_word(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+fn resolve_o3_anchor_location(
+    cm: &CodegenMap,
+    anchor_id: &str,
+) -> (String, Option<(usize, usize)>) {
+    if let Some(r) = cm.fn_hole_ranges.get(anchor_id) {
+        let f = if r.file.is_empty() { "src/main.rs".to_string() } else { r.file.clone() };
+        return (f, Some((r.start_line, r.end_line)));
+    }
+    if let Some(r) = cm.hole_ranges.get(anchor_id) {
+        let f = if r.file.is_empty() { "src/main.rs".to_string() } else { r.file.clone() };
+        return (f, Some((r.start_line, r.end_line)));
+    }
+    if let Some(fh) = cm.fn_holes.iter().find(|fh| fh.id == anchor_id) {
+        let f = if fh.file.is_empty() { "src/main.rs".to_string() } else { fh.file.clone() };
+        return (f, Some((fh.start_line, fh.end_line)));
+    }
+    if let Some(h) = cm.holes.iter().find(|h| h.id == anchor_id) {
+        let f = if h.file.is_empty() { "src/main.rs".to_string() } else { h.file.clone() };
+        return (f, Some((h.line.max(1), h.line.max(1))));
+    }
+    ("src/main.rs".to_string(), None)
+}
+
+fn extract_anchor_slice(
+    src: &str,
+    anchor_id: &str,
+    fallback_range: Option<(usize, usize)>,
+) -> Option<(String, usize)> {
+    let markers = [
+        (format!("/* @fn_begin({anchor_id}) */"), format!("/* @fn_end({anchor_id}) */")),
+        (format!("/* @hole_begin({anchor_id}) */"), format!("/* @hole_end({anchor_id}) */")),
+    ];
+    for (begin_tok, end_tok) in markers {
+        if let Some(b_pos) = src.find(&begin_tok) {
+            let after_b = b_pos + begin_tok.len();
+            let start_line = src[..b_pos].bytes().filter(|&b| b == b'\n').count() + 1;
+            if let Some(e_rel) = src[after_b..].find(&end_tok) {
+                return Some((src[after_b..after_b + e_rel].to_string(), start_line));
+            }
+        }
+    }
+    if let Some((start_line, end_line)) = fallback_range {
+        if start_line > 0 && end_line >= start_line {
+            let lines: Vec<&str> = src.lines().collect();
+            let s_idx = start_line.saturating_sub(1).min(lines.len());
+            let e_idx = end_line.min(lines.len());
+            if s_idx < e_idx {
+                return Some((lines[s_idx..e_idx].join("\n"), start_line));
+            }
+        }
+    }
+    None
+}
+
+fn line_has_field_mutation(line: &str, field: &str) -> bool {
+    if !contains_ident(line, field) {
+        return false;
+    }
+    // Assignment operators `+=`, `-=`, `*=`, `/=`, or single `=` (not `==`, `!=`, `<=`, `>=`, `=>`).
+    if line.contains("+=") || line.contains("-=") || line.contains("*=") || line.contains("/=") {
+        return true;
+    }
+    for (idx, _) in line.match_indices('=') {
+        let prev = idx.checked_sub(1).and_then(|p| line.as_bytes().get(p).copied());
+        let next = line.as_bytes().get(idx + 1).copied();
+        if !matches!(prev, Some(b'=') | Some(b'!') | Some(b'<') | Some(b'>'))
+            && !matches!(next, Some(b'=') | Some(b'>'))
+        {
+            return true;
+        }
+    }
+    [
+        ".store(",
+        ".fetch_add(",
+        ".fetch_sub(",
+        ".swap(",
+        ".insert(",
+        ".push(",
+        ".remove(",
+        ".clear(",
+        "replace(",
+    ]
+    .iter()
+    .any(|m| line.contains(m))
+}
+
+fn o3_polarity_matches(slice: &str, field: &str, modeled_expr: &str) -> bool {
+    let expr = modeled_expr.trim();
+    let mut relevant_lines = Vec::new();
+    for line in slice.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !line_has_field_mutation(trimmed, field) {
+            continue;
+        }
+        relevant_lines.push(trimmed);
+    }
+    if relevant_lines.is_empty() {
+        return false;
+    }
+    let joined = relevant_lines.join(" ");
+    let has_inc = joined.contains("+=")
+        || joined.contains(" + ")
+        || joined.contains("fetch_add")
+        || joined.contains("saturating_add")
+        || joined.contains("wrapping_add")
+        || joined.contains("checked_add");
+    let has_dec = joined.contains("-=")
+        || joined.contains(" - ")
+        || joined.contains("fetch_sub")
+        || joined.contains("saturating_sub")
+        || joined.contains("wrapping_sub")
+        || joined.contains("checked_sub");
+
+    let mentions_field = contains_ident(expr, field) || expr.contains(field);
+    let is_inc_expr = mentions_field
+        && (expr.contains(" + ") || expr.contains(&format!("{field} +")) || expr.contains(&format!("+ {field}")));
+    let is_dec_expr = mentions_field
+        && (expr.contains(" - ") || expr.contains(&format!("{field} -")));
+
+    if is_inc_expr {
+        return has_inc && !(has_dec && !has_inc);
+    }
+    if is_dec_expr {
+        return has_dec && !(has_inc && !has_dec);
+    }
+    if expr == "true" {
+        return relevant_lines.iter().any(|l| contains_ident(l, "true"));
+    }
+    if expr == "false" {
+        return relevant_lines.iter().any(|l| contains_ident(l, "false"));
+    }
+    if let Ok(target_num) = expr.parse::<i64>() {
+        let expected_rhs = format!("= {target_num}");
+        if relevant_lines.iter().any(|l| l.contains(&expected_rhs)) {
+            return true;
+        }
+        // Reject explicit constant assignments to a contradictory literal (e.g. `= 0` when `1` expected).
+        for line in &relevant_lines {
+            if let Some((_, rhs)) = line.split_once('=') {
+                let rhs_num = rhs.trim().trim_end_matches(';').trim();
+                if let Ok(n) = rhs_num.parse::<i64>() {
+                    if n == target_num {
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn check_o3_obligations(
+    cm: &CodegenMap,
+    project_dir: &std::path::Path,
+    module_filter: Option<&str>,
+) -> Vec<RefinementViolation> {
+    let mut violations = Vec::new();
+    let mut file_cache: HashMap<String, Option<String>> = HashMap::new();
+
+    for ob in &cm.o3_obligations {
+        if let Some(m) = module_filter {
+            if ob.module != m {
+                continue;
+            }
+        }
+        let (rel_file, fallback_range) = resolve_o3_anchor_location(cm, &ob.anchor_id);
+        let src_opt = file_cache
+            .entry(rel_file.clone())
+            .or_insert_with(|| std::fs::read_to_string(project_dir.join(&rel_file)).ok());
+        let Some(src) = src_opt.as_deref() else {
+            violations.push(RefinementViolation {
+                obligation: "O3_data_guard".to_string(),
+                kind: "missing_or_contradictory_update".to_string(),
+                message: format!(
+                    "O3 obligation `{}` expected source file `{rel_file}` for anchor `{}`",
+                    ob.id, ob.anchor_id
+                ),
+                hole_id: Some(ob.anchor_id.clone()),
+                sid: Some(ob.sid.clone()),
+                req_clauses: ob.req.clone(),
+                rust_span: Some(rel_file.clone()),
+                witness_trace: Vec::new(),
+                expected_spec_ops: Vec::new(),
+            });
+            continue;
+        };
+
+        let Some((slice, start_line)) = extract_anchor_slice(src, &ob.anchor_id, fallback_range)
+        else {
+            violations.push(RefinementViolation {
+                obligation: "O3_data_guard".to_string(),
+                kind: "missing_or_contradictory_update".to_string(),
+                message: format!(
+                    "O3 obligation `{}` could not locate anchor `{}` in `{rel_file}`",
+                    ob.id, ob.anchor_id
+                ),
+                hole_id: Some(ob.anchor_id.clone()),
+                sid: Some(ob.sid.clone()),
+                req_clauses: ob.req.clone(),
+                rust_span: Some(rel_file.clone()),
+                witness_trace: Vec::new(),
+                expected_spec_ops: Vec::new(),
+            });
+            continue;
+        };
+
+        let code = strip_rust_comments(&slice);
+        if !o3_polarity_matches(&code, &ob.target_field, &ob.expr) {
+            violations.push(RefinementViolation {
+                obligation: "O3_data_guard".to_string(),
+                kind: "missing_or_contradictory_update".to_string(),
+                message: format!(
+                    "O3 data-guard `{}` in anchor `{}` (`{}::{}` sid `{}`) does not reflect `{}` := `{}`",
+                    ob.id,
+                    ob.anchor_id,
+                    ob.module,
+                    ob.function,
+                    ob.sid,
+                    ob.target_field,
+                    ob.expr
+                ),
+                hole_id: Some(ob.anchor_id.clone()),
+                sid: Some(ob.sid.clone()),
+                req_clauses: ob.req.clone(),
+                rust_span: Some(format!("{rel_file}:{start_line}")),
+                witness_trace: Vec::new(),
+                expected_spec_ops: Vec::new(),
+            });
+        }
+    }
+    violations
 }
 
 fn hole_metadata(
@@ -588,6 +966,9 @@ fn hole_metadata(
             Some(h.sid.clone())
         };
         return (sid, h.req.clone());
+    }
+    if let Some(fh) = cm.fn_holes.iter().find(|fh| fh.id == hid) {
+        return (None, fh.req.clone());
     }
     if let Some(th) = cm.type_holes.iter().find(|th| th.id == hid) {
         return (None, th.req.clone());
@@ -1848,5 +2229,159 @@ mod tests {
             rep.outcome, "pass",
             "expected worker modular refinement to pass with silent storage ops: {rep:?}"
         );
+    }
+
+    #[test]
+    fn anchor_codegen_and_o3_data_guard_verification() {
+        let prog: Program = serde_json::from_str(
+            r#"{
+                "version": "4.0.0",
+                "program": "counter",
+                "entry": "main::main",
+                "modules": [{
+                    "name": "main",
+                    "provides": {"resources": ["m", "cnt", "ch"], "functions": ["main", "worker"]},
+                    "requires": {"resources": [], "functions": []},
+                    "resources": [
+                        {"name": "m", "kind": "sync", "type": "Mutex", "mode": "Sync"},
+                        {"name": "ch", "kind": "sync", "type": "Channel", "mode": "Sync", "base": {"Int": [0, 10]}, "capacity": 4},
+                        {"name": "cnt", "kind": "var", "type": "Var", "base": {"Int": [0, 10]}, "init": 0}
+                    ],
+                    "protection": [{"var": "cnt", "lock": "m"}],
+                    "functions": [
+                        {
+                            "name": "main",
+                            "kind": "normal",
+                            "body": [
+                                {"sid": "s1", "kind": "scope", "funcs": ["worker"]},
+                                {"sid": "s2", "kind": "return"}
+                            ]
+                        },
+                        {
+                            "name": "worker",
+                            "kind": "normal",
+                            "body": [
+                                {"sid": "s1", "kind": "mutex_lock", "resource": "m"},
+                                {
+                                    "sid": "s2",
+                                    "kind": "seq_hole",
+                                    "id": "h1",
+                                    "desc": "increment cnt",
+                                    "reads": ["cnt"],
+                                    "writes": ["cnt"],
+                                    "expected_type": "()",
+                                    "updates_modeled": [
+                                        {"target": "cnt", "expr": "cnt + 1"}
+                                    ]
+                                },
+                                {"sid": "s3", "kind": "channel_send", "channel": "ch", "value": "1"},
+                                {"sid": "s4", "kind": "mutex_unlock", "resource": "m"},
+                                {"sid": "s5", "kind": "channel_recv", "channel": "ch", "dst": "_"},
+                                {"sid": "s6", "kind": "return"}
+                            ]
+                        }
+                    ]
+                }]
+            }"#,
+        )
+        .expect("parse");
+
+        let sem = program::lower(&prog).expect("lower");
+        let generated = concir_codegen::generate_with_mode(&sem, concir_codegen::CodegenMode::Anchor)
+            .expect("anchor codegen");
+        assert!(generated.main_rs.contains("#![forbid(unsafe_code)]"));
+        assert!(generated.main_rs.contains("pub(crate) struct Guarded_r_main__m"));
+        assert!(generated.main_rs.contains("pub cnt: i64"));
+        assert!(generated.main_rs.contains("pub(crate) struct MpscChannel<T>"));
+        assert!(generated.main_rs.contains("/* @fn_begin(fn_main_worker) */"));
+        assert_eq!(generated.map.mode, "anchor");
+        assert_eq!(generated.map.o3_obligations.len(), 1);
+        assert_eq!(generated.map.o3_obligations[0].anchor_id, "fn_main_worker");
+        assert_eq!(generated.map.o3_obligations[0].target_field, "cnt");
+
+        let impl_net: ImplNet = serde_json::from_str(
+            r#"{
+                "schema": "concir-impl-net/1",
+                "crate": "cir_generated",
+                "states": [
+                    {"id": 0, "initial": true, "terminal": false, "deadlock": false},
+                    {"id": 1, "initial": false, "terminal": false, "deadlock": false, "held_locks": ["main::m"]},
+                    {"id": 2, "initial": false, "terminal": false, "deadlock": false, "held_locks": ["main::m"]},
+                    {"id": 3, "initial": false, "terminal": false, "deadlock": false},
+                    {"id": 4, "initial": false, "terminal": true, "deadlock": false}
+                ],
+                "transitions": [
+                    {"id": 0, "observable": true, "op": "mutex_lock", "resource": "main::m"},
+                    {"id": 1, "observable": true, "op": "channel_send", "resource": "main::ch"},
+                    {"id": 2, "observable": true, "op": "mutex_unlock", "resource": "main::m"},
+                    {"id": 3, "observable": true, "op": "channel_recv", "resource": "main::ch"}
+                ],
+                "edges": [
+                    {"from": 0, "to": 1, "transition": 0},
+                    {"from": 1, "to": 2, "transition": 1},
+                    {"from": 2, "to": 3, "transition": 2},
+                    {"from": 3, "to": 4, "transition": 3}
+                ],
+                "purity_violations": [],
+                "completed_functions": []
+            }"#,
+        )
+        .expect("impl_net");
+
+        let tmp = std::env::temp_dir().join(format!("concir_o3_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        concir_codegen::write_project(&tmp, &generated).expect("write project");
+
+        // 1. Skeleton (no mutation yet) must fail O3_data_guard.
+        let rep_missing = verify_refinement_with_project(
+            &prog,
+            &impl_net,
+            None,
+            Some(&generated.map),
+            None,
+            Some(&tmp),
+        )
+        .expect("verify missing");
+        assert_eq!(rep_missing.outcome, "fail");
+        assert!(!rep_missing.checks.data_guards);
+        assert!(rep_missing.violations.iter().any(|v| v.obligation == "O3_data_guard"));
+
+        // 2. Contradictory mutation (`cnt -= 1`) must fail O3_data_guard.
+        let bad_main = generated.main_rs.replace(
+            "let _ = &shared;",
+            "let mut g = shared.r_main__m.lock().unwrap(); g.cnt -= 1;",
+        );
+        std::fs::write(tmp.join("src/main.rs"), &bad_main).expect("write bad");
+        let rep_contra = verify_refinement_with_project(
+            &prog,
+            &impl_net,
+            None,
+            Some(&generated.map),
+            None,
+            Some(&tmp),
+        )
+        .expect("verify contradictory");
+        assert_eq!(rep_contra.outcome, "fail");
+        assert!(!rep_contra.checks.data_guards);
+
+        // 3. Matching increment (`cnt += 1`) must pass all checks including O3_data_guard.
+        let good_main = generated.main_rs.replace(
+            "let _ = &shared;",
+            "let mut g = shared.r_main__m.lock().unwrap(); g.cnt += 1;",
+        );
+        std::fs::write(tmp.join("src/main.rs"), &good_main).expect("write good");
+        let rep_ok = verify_refinement_with_project(
+            &prog,
+            &impl_net,
+            None,
+            Some(&generated.map),
+            None,
+            Some(&tmp),
+        )
+        .expect("verify ok");
+        assert_eq!(rep_ok.outcome, "pass", "expected pass: {rep_ok:?}");
+        assert!(rep_ok.checks.data_guards);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

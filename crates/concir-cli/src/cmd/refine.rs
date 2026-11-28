@@ -6,7 +6,7 @@ use concir_sem::program;
 use concir_verify::conform::conform_events;
 use concir_verify::contract::ContractSpec;
 use concir_verify::refinement::design::verify_design_refinement;
-use concir_verify::refinement::{verify_refinement_for_module, ImplNet};
+use concir_verify::refinement::{verify_refinement_with_project, ImplNet};
 use concir_verify::req_check::ReqProgram;
 
 use super::{flag_value, parse_contract_raw, parse_program, parse_program_raw, read, versioned, EXIT_FAIL, EXIT_INVALID, EXIT_UNKNOWN, EXIT_UNSUPPORTED, EXIT_USAGE};
@@ -54,6 +54,7 @@ pub fn run_verify_refinement(args: &[String]) {
     let contract_path = flag_value(args, "--contract");
     let codegen_map_path = flag_value(args, "--codegen-map");
     let module_filter = flag_value(args, "--module");
+    let project_dir = flag_value(args, "--project-dir");
     let out_path = flag_value(args, "--out").or_else(|| flag_value(args, "--output"));
 
     let spec_prog = parse_program(&spec_path);
@@ -72,12 +73,13 @@ pub fn run_verify_refinement(args: &[String]) {
         })
     });
 
-    let report = match verify_refinement_for_module(
+    let report = match verify_refinement_with_project(
         &spec_prog,
         &impl_net,
         contract.as_ref(),
         codegen_map.as_ref(),
         module_filter.as_deref(),
+        project_dir.as_deref().map(std::path::Path::new),
     ) {
         Ok(r) => r,
         Err(e) => {
