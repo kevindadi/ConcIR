@@ -275,3 +275,107 @@ fn milestone_reached_predicate_works_on_petri_and_interp() {
         assert_eq!(rep.outcome, Outcome::Pass, "engine {engine:?}: {rep:?}");
     }
 }
+
+#[test]
+fn req_ir_witness_animations_and_state_gluing_verification() {
+    let mut req = producer_consumer_req_ir();
+    req.gluing.push(concir::req_ir::StateGluingRule {
+        req_var: "items".into(),
+        code_expr: "items".into(),
+        description: Some("abstract item count equals code items variable".into()),
+    });
+
+    // 1. Check witness_animations on check_req_program.
+    let req_rep = check_req_program(&req, None, 10_000);
+    assert_eq!(req_rep.outcome, "pass");
+    assert_eq!(req_rep.witness_animations.len(), 2);
+    assert!(req_rep
+        .witness_animations
+        .iter()
+        .any(|w| w.milestone == "item_consumed" && w.narrative.contains("producer#0") && w.narrative.contains("consumer#1")));
+
+    // 2. Valid SCIR design satisfies both weak_simulation and state_gluing.
+    let ok_prog = valid_scir_design(true, false);
+    let ok_rep = verify_design_refinement(&req, &ok_prog, None, AnalysisBounds::default());
+    assert_eq!(ok_rep.outcome, "pass", "expected pass: {ok_rep:?}");
+    assert!(ok_rep.checks.state_gluing);
+
+    // 3. Matching milestones with mismatched state gluing (items stays 0) fails with gluing_mismatch.
+    let mut bad_gluing_req = producer_consumer_req_ir();
+    bad_gluing_req.gluing.push(concir::req_ir::StateGluingRule {
+        req_var: "items".into(),
+        code_expr: "items + 1".into(),
+        description: Some("deliberately broken gluing offset".into()),
+    });
+    let bad_rep = verify_design_refinement(&bad_gluing_req, &ok_prog, None, AnalysisBounds::default());
+    assert_eq!(bad_rep.outcome, "fail");
+    assert!(!bad_rep.checks.state_gluing);
+    assert!(
+        bad_rep.violations.iter().any(|v| v.kind == "gluing_mismatch"),
+        "expected gluing_mismatch in {:?}",
+        bad_rep.violations
+    );
+}
+
+#[test]
+fn causal_trace_and_triage_category_classify_lock_order_deadlock() {
+    let json = r#"{
+        "program": "abba_triage",
+        "version": "4.0.0",
+        "entry": "main::main",
+        "modules": [{
+            "name": "main",
+            "resources": [
+                {"name": "m1", "kind": "sync", "type": "Mutex", "mode": "Sync"},
+                {"name": "m2", "kind": "sync", "type": "Mutex", "mode": "Sync"}
+            ],
+            "functions": [
+                {
+                    "name": "t1",
+                    "kind": "normal",
+                    "body": [
+                        {"sid": "s1", "kind": "mutex_lock", "resource": "m1"},
+                        {"sid": "s2", "kind": "mutex_lock", "resource": "m2"},
+                        {"sid": "s3", "kind": "mutex_unlock", "resource": "m2"},
+                        {"sid": "s4", "kind": "mutex_unlock", "resource": "m1"},
+                        {"sid": "s5", "kind": "return"}
+                    ]
+                },
+                {
+                    "name": "t2",
+                    "kind": "normal",
+                    "body": [
+                        {"sid": "s1", "kind": "mutex_lock", "resource": "m2"},
+                        {"sid": "s2", "kind": "mutex_lock", "resource": "m1"},
+                        {"sid": "s3", "kind": "mutex_unlock", "resource": "m1"},
+                        {"sid": "s4", "kind": "mutex_unlock", "resource": "m2"},
+                        {"sid": "s5", "kind": "return"}
+                    ]
+                },
+                {
+                    "name": "main",
+                    "kind": "normal",
+                    "body": [
+                        {"sid": "s1", "kind": "spawn", "func": "t1", "handle": "h1"},
+                        {"sid": "s2", "kind": "spawn", "func": "t2", "handle": "h2"},
+                        {"sid": "s3", "kind": "join", "handle": "h1"},
+                        {"sid": "s4", "kind": "join", "handle": "h2"},
+                        {"sid": "s5", "kind": "return"}
+                    ]
+                }
+            ]
+        }]
+    }"#;
+    let prog: Program = serde_json::from_str(json).unwrap();
+    let contract: ContractSpec = serde_json::from_str(
+        r#"{"name": "df", "properties": [{"id": "df", "kind": "deadlock_free"}]}"#,
+    )
+    .unwrap();
+    let rep = verify_program(&prog, &contract, EngineKind::Petri);
+    assert_eq!(rep.outcome, Outcome::Fail);
+    assert!(!rep.diagnostics.is_empty());
+    let d = &rep.diagnostics[0];
+    assert_eq!(d.triage_category.as_deref(), Some("lock_order_deadlock"));
+    assert!(!d.causal_trace.is_empty());
+    assert!(d.causal_trace.iter().any(|c| c.action.contains("mutex_lock")));
+}

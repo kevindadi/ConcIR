@@ -27,6 +27,21 @@ pub struct CirStatementRef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CausalStep {
+    pub seq: usize,
+    pub thread: u32,
+    pub role_fn: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scir_id: Option<String>,
+    pub sid: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub req: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticRecord {
     pub property: String,
     pub outcome: Outcome,
@@ -46,6 +61,12 @@ pub struct DiagnosticRecord {
     /// Who holds/waits on what in the counterexample state.
     #[serde(default)]
     pub doom_state: DoomState,
+    /// TraceMap/SCIR-folded causal step sequence filtering out internal branches/gotos.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causal_trace: Vec<CausalStep>,
+    /// Obligation-driven triage class (`lock_order_deadlock`, `condvar_lost_wakeup`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_category: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,6 +339,8 @@ pub fn verify_with_por<S: TransitionSystem>(
                         repair_hints: hints,
                         counterexample_names: Vec::new(),
                         doom_state: Default::default(),
+                        causal_trace: Vec::new(),
+                        triage_category: Some("unreachable_goal".to_string()),
                     });
                 }
                 results.push(PropertyResult::simple(

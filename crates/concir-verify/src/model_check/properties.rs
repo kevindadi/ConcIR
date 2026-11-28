@@ -191,6 +191,8 @@ pub(super) fn check_property<S: TransitionSystem>(
                             repair_hints: hints,
                             counterexample_names: ce_names,
                             doom_state,
+                            causal_trace: Vec::new(),
+                            triage_category: Some("unreachable_goal".into()),
                         });
                     }
                     PropertyResult::simple(
@@ -236,6 +238,8 @@ pub(super) fn check_property<S: TransitionSystem>(
                     repair_hints: hints,
                     counterexample_names: ce_names,
                     doom_state,
+                    causal_trace: Vec::new(),
+                    triage_category: Some("unreachable_goal".into()),
                 });
                 return PropertyResult::simple(id, Outcome::Fail, "goal never reachable");
             }
@@ -396,6 +400,8 @@ pub(super) fn check_property<S: TransitionSystem>(
                     ],
                     counterexample_names: Vec::new(),
                     doom_state: Default::default(),
+                    causal_trace: Vec::new(),
+                    triage_category: Some("vacuous_implication".into()),
                 });
                 prop_res.outcome = Outcome::Fail;
                 prop_res.vacuous = true;
@@ -768,7 +774,9 @@ pub(super) fn check_health_property<S: TransitionSystem>(
             .map(|i| cir_ref(program, i.function, i.sid))
             .collect();
         let ce_names: Vec<String> = ce.iter().map(|l| render_step_label(program, l)).collect();
+        let causal_trace = super::diagnostics::fold_causal_trace(program, &ce);
         let doom_state = system.doom_snapshot(state);
+        let triage = super::diagnostics::classify_triage(id, Some(v.kind), &doom_state, false, false);
         diagnostics.push(DiagnosticRecord {
             property: id.into(),
             outcome: Outcome::Fail,
@@ -785,6 +793,8 @@ pub(super) fn check_health_property<S: TransitionSystem>(
             repair_hints: doom_hints(&doom_state),
             counterexample_names: ce_names,
             doom_state,
+            causal_trace,
+            triage_category: Some(triage),
         });
         return PropertyResult {
             id: id.into(),
@@ -885,6 +895,8 @@ pub(super) fn finalize_temporal_result<S: TransitionSystem>(
                 ],
                 counterexample_names: Vec::new(),
                 doom_state: Default::default(),
+                causal_trace: Vec::new(),
+                triage_category: Some("vacuous_implication".into()),
             });
             return PropertyResult {
                 id: id.into(),
@@ -959,7 +971,9 @@ pub(super) fn finalize_temporal_result<S: TransitionSystem>(
         .map(|i| cir_ref(program, i.function, i.sid))
         .collect();
     let ce_names: Vec<String> = ce.iter().map(|l| render_step_label(program, l)).collect();
+    let causal_trace = super::diagnostics::fold_causal_trace(program, &ce);
     let doom_state = system.doom_snapshot(state);
+    let triage = super::diagnostics::classify_triage(id, None, &doom_state, false, false);
     let mut hints = doom_hints(&doom_state);
     if cycle_len > 0 {
         hints.push(format!(
@@ -986,6 +1000,8 @@ pub(super) fn finalize_temporal_result<S: TransitionSystem>(
         repair_hints: hints,
         counterexample_names: ce_names,
         doom_state,
+        causal_trace,
+        triage_category: Some(triage),
     });
 
     PropertyResult {

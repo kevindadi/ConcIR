@@ -69,6 +69,16 @@ pub struct ReqStep {
     pub req: Vec<String>,
 }
 
+/// Gluing invariant binding one abstract `ReqProgram` state variable to a
+/// concrete `SemProgram` expression over shared variables / channels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateGluingRule {
+    pub req_var: String,
+    pub code_expr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 /// Top-level abstract requirement net (`concir-req-ir/1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReqProgram {
@@ -83,6 +93,28 @@ pub struct ReqProgram {
     pub milestones: Vec<MilestoneSpec>,
     #[serde(default)]
     pub steps: Vec<ReqStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gluing: Vec<StateGluingRule>,
+}
+
+/// One fired requirement transition along a witness scenario trace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WitnessStep {
+    pub step_id: String,
+    pub role: String,
+    pub instance: usize,
+    pub from_state: String,
+    pub to_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+}
+
+/// ProB-style witness animation demonstrating one reachable milestone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WitnessAnimation {
+    pub milestone: String,
+    pub steps: Vec<WitnessStep>,
+    pub narrative: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +149,8 @@ pub struct ReqCheckReport {
     pub reachable_milestones: Vec<String>,
     pub missing_milestones: Vec<String>,
     pub deadlock_states: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_animations: Vec<WitnessAnimation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<ReqDiagnostic>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

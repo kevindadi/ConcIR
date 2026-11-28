@@ -4,16 +4,16 @@ use std::collections::HashSet;
 use concir_engine::graph::StateGraph;
 use concir_sem::ids::FunctionId;
 use concir_sem::outcome::{
-    BoundaryEvent, Invalid, Outcome, StepLabel, Unsupported,
+    BoundaryEvent, Invalid, Outcome, Phase, StepLabel, Unsupported,
 };
-use concir_sem::program::SemProgram;
+use concir_sem::program::{SemOp, SemProgram};
 use concir_sem::system::{
     DoomState, DoomThread,
     TransitionSystem,
 };
+use unipn::analysis::obligations::BugKind;
 
-
-use super::{CirStatementRef, DiagnosticRecord, VerificationReport};
+use super::{CausalStep, CirStatementRef, DiagnosticRecord, VerificationReport};
 
 pub(super) fn report_early(
     outcome: Outcome,
@@ -91,9 +91,12 @@ pub(super) fn make_diagnostic<S: TransitionSystem>(
         .collect();
     let ce = counterexample(graph, idx);
     let ce_names = ce.iter().map(|label| render_step_label(program, label)).collect();
+    let causal_trace = fold_causal_trace(program, &ce);
     let doom_state = system.doom_snapshot(state);
     let mut hints = Vec::new();
     hints.extend(doom_hints(&doom_state));
+    let is_deadlock = message.contains("deadlock") || id == "deadlock-free";
+    let triage_category = Some(classify_triage(id, None, &doom_state, false, is_deadlock));
     DiagnosticRecord {
         property: id.into(),
         outcome,
@@ -113,6 +116,8 @@ pub(super) fn make_diagnostic<S: TransitionSystem>(
         repair_hints: hints,
         counterexample_names: ce_names,
         doom_state,
+        causal_trace,
+        triage_category,
     }
 }
 
@@ -246,4 +251,173 @@ pub(super) fn holds_all_hint(
         )),
         _ => None,
     }
+}
+
+fn summarize_sem_op(program: &SemProgram, op: &SemOp, phase: Phase) -> Option<String> {
+    let rname = |r: concir_sem::ids::ResourceId| {
+        let res = program.resource(r);
+        format!("{}::{}", program.module_name(res.module), res.name)
+    };
+    Some(match op {
+        SemOp::Nop | SemOp::Goto { .. } => return None,
+        SemOp::AssignLocal { .. } => return None,
+        SemOp::Branch { .. } | SemOp::Switch { .. } => return None,
+        SemOp::ReadShared { resource, .. } => format!("read_shared({})", rname(*resource)),
+        SemOp::WriteShared { resource, .. } => format!("write_shared({})", rname(*resource)),
+        SemOp::AtomicLoad { resource, ordering, .. } => {
+            format!("atomic_load({}, {:?})", rname(*resource), ordering)
+        }
+        SemOp::AtomicStore { resource, ordering, .. } => {
+            format!("atomic_store({}, {:?})", rname(*resource), ordering)
+        }
+        SemOp::AtomicCas { resource, ordering, .. } => {
+            format!("atomic_cas({}, {:?})", rname(*resource), ordering)
+        }
+        SemOp::MutexLock { resource } => format!("mutex_lock({}, {:?})", rname(*resource), phase),
+        SemOp::MutexUnlock { resource } => format!("mutex_unlock({})", rname(*resource)),
+        SemOp::RwLockRead { resource } => format!("rwlock_read({}, {:?})", rname(*resource), phase),
+        SemOp::RwLockWrite { resource } => format!("rwlock_write({}, {:?})", rname(*resource), phase),
+        SemOp::RwLockUnlock { resource } => format!("rwlock_unlock({})", rname(*resource)),
+        SemOp::ChannelSend { channel, .. } => format!("channel_send({})", rname(*channel)),
+        SemOp::ChannelRecv { channel, .. } => format!("channel_recv({})", rname(*channel)),
+        SemOp::CondvarWait { condvar, lock } => {
+            format!("condvar_wait({}, {}, {:?})", rname(*condvar), rname(*lock), phase)
+        }
+        SemOp::CondvarNotify { condvar } => format!("condvar_notify({})", rname(*condvar)),
+        SemOp::CondvarNotifyAll { condvar } => format!("condvar_notify_all({})", rname(*condvar)),
+        SemOp::SemaphoreAcquire { resource, .. } => format!("sem_acquire({})", rname(*resource)),
+        SemOp::SemaphoreRelease { resource, .. } => format!("sem_release({})", rname(*resource)),
+        SemOp::Call { func, .. } => {
+            let cf = program.function(*func);
+            format!("call({}::{})", program.module_name(cf.module), cf.name)
+        }
+        SemOp::Spawn { func, handle } => {
+            let cf = program.function(*func);
+            format!("spawn({}::{} -> {handle})", program.module_name(cf.module), cf.name)
+        }
+        SemOp::Scope { funcs } => format!("scope({} workers)", funcs.len()),
+        SemOp::Join { handle } => format!("join({handle})"),
+        SemOp::Return { .. } => return None,
+        SemOp::SeqHole { id, writes, .. } => {
+            if writes.is_empty() {
+                format!("seq_hole({id})")
+            } else {
+                format!("seq_hole({id}, writes=[{}])", writes.join(","))
+            }
+        }
+        SemOp::Unsupported { construct } => format!("unsupported({construct})"),
+    })
+}
+
+/// Collapse flat lowered trace steps into concise SCIR-level causal steps.
+pub(super) fn fold_causal_trace(program: &SemProgram, ce: &[StepLabel]) -> Vec<CausalStep> {
+    let mut out = Vec::new();
+    for label in ce {
+        let f = program.function(label.origin.function);
+        let role_fn = format!("{}::{}", program.module_name(f.module), f.name);
+        let Some(sid_idx) = label.origin.sid else {
+            continue;
+        };
+        let Some(stmt) = f.body.get(sid_idx) else {
+            continue;
+        };
+        let action = match summarize_sem_op(program, &stmt.op, label.origin.phase) {
+            Some(a) => a,
+            None if stmt.milestone.is_some() => format!("milestone({})", stmt.milestone.as_deref().unwrap_or("")),
+            None => continue,
+        };
+        out.push(CausalStep {
+            seq: out.len() + 1,
+            thread: label.thread.map(|t| t.0 as u32).unwrap_or(0),
+            role_fn,
+            scir_id: None,
+            sid: stmt.sid.clone(),
+            action,
+            milestone: stmt.milestone.clone(),
+            req: stmt.req.clone(),
+        });
+    }
+    out
+}
+
+pub(super) fn classify_triage(
+    _id: &str,
+    bug: Option<BugKind>,
+    doom: &DoomState,
+    vacuous: bool,
+    is_deadlock: bool,
+) -> String {
+    if vacuous {
+        return "vacuous_implication".into();
+    }
+    if let Some(kind) = bug {
+        return match kind {
+            BugKind::DoubleLock => "double_lock".into(),
+            BugKind::DataRace => "data_race".into(),
+            BugKind::WeakOrderingHazard => "weak_ordering_hazard".into(),
+            BugKind::LostWakeup | BugKind::WakeStarvation => "condvar_lost_wakeup".into(),
+            BugKind::ResourceLeak => "resource_leak".into(),
+            BugKind::Deadlock | BugKind::PartialDeadlock | BugKind::AcquireStarvation => {
+                if has_lock_cycle(doom) {
+                    "lock_order_deadlock".into()
+                } else if doom.threads.iter().any(|t| {
+                    t.waiting_on
+                        .as_ref()
+                        .is_some_and(|w| w.kind == "condvar")
+                }) {
+                    "condvar_lost_wakeup".into()
+                } else {
+                    "deadlock".into()
+                }
+            }
+        };
+    }
+    if is_deadlock {
+        if has_lock_cycle(doom) {
+            return "lock_order_deadlock".into();
+        }
+        if doom.threads.iter().any(|t| {
+            t.waiting_on
+                .as_ref()
+                .is_some_and(|w| w.kind == "condvar")
+        }) {
+            return "condvar_lost_wakeup".into();
+        }
+        return "deadlock".into();
+    }
+    "safety_or_liveness".into()
+}
+
+fn is_lock_wait_kind(kind: &str) -> bool {
+    matches!(kind, "mutex" | "rwlock_read" | "rwlock_write" | "lock")
+}
+
+fn has_lock_cycle(doom: &DoomState) -> bool {
+    let lock_waiters: std::collections::HashMap<&str, &DoomThread> = doom
+        .threads
+        .iter()
+        .filter_map(|t| {
+            let w = t.waiting_on.as_ref()?;
+            if is_lock_wait_kind(&w.kind) {
+                w.resource.as_deref().map(|r| (r, t))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for t in &doom.threads {
+        if let Some(w) = &t.waiting_on
+            && is_lock_wait_kind(&w.kind)
+            && let Some(wait_res) = w.resource.as_deref()
+        {
+            for held in &t.holds {
+                if let Some(other) = lock_waiters.get(held.as_str())
+                    && other.holds.iter().any(|h| h == wait_res)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
