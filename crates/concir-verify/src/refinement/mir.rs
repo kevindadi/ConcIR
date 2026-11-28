@@ -875,6 +875,9 @@ fn check_o3_obligations(
     project_dir: &std::path::Path,
     module_filter: Option<&str>,
 ) -> Vec<RefinementViolation> {
+    if cm.mode != "anchor" {
+        return Vec::new();
+    }
     let mut violations = Vec::new();
     let mut file_cache: HashMap<String, Option<String>> = HashMap::new();
 

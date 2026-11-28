@@ -167,24 +167,29 @@ fn emit_pure_entry_body(program: &SemProgram, g: &mut Gen<'_>, func: &SemFunctio
         match &stmt.op {
             SemOp::Scope { funcs } => {
                 has_stmt = true;
-                g.emit(format!("{indent}    let mut __hs = Vec::new();"));
-                for fid in funcs {
+                for (i, fid) in funcs.iter().enumerate() {
                     let cf = g.fn_ref(*fid);
-                    g.emit(format!("{indent}    {{"));
-                    g.emit(format!("{indent}        let __sh = shared.clone();"));
+                    g.emit(format!("{indent}    let __h{i} = {{"));
                     g.emit(format!(
-                        "{indent}        __hs.push(std::thread::spawn(move || {cf}(__sh)));"
+                        "{indent}        let __sh = std::sync::Arc::clone(&shared);"
                     ));
-                    g.emit(format!("{indent}    }}"));
+                    g.emit(format!(
+                        "{indent}        std::thread::spawn(move || {cf}(__sh))"
+                    ));
+                    g.emit(format!("{indent}    }};"));
                 }
-                g.emit(format!("{indent}    for __h in __hs {{ __h.join().unwrap(); }}"));
+                for i in 0..funcs.len() {
+                    g.emit(format!("{indent}    __h{i}.join().unwrap();"));
+                }
             }
             SemOp::Spawn { func: child, handle } => {
                 has_stmt = true;
                 let cf = g.fn_ref(*child);
                 let h = format!("_h_{}", sanitize(handle));
                 g.emit(format!("{indent}    let {h} = {{"));
-                g.emit(format!("{indent}        let __sh = shared.clone();"));
+                g.emit(format!(
+                    "{indent}        let __sh = std::sync::Arc::clone(&shared);"
+                ));
                 g.emit(format!(
                     "{indent}        std::thread::spawn(move || {cf}(__sh))"
                 ));
@@ -198,7 +203,9 @@ fn emit_pure_entry_body(program: &SemProgram, g: &mut Gen<'_>, func: &SemFunctio
             SemOp::Call { func: callee, .. } => {
                 has_stmt = true;
                 let cf = g.fn_ref(*callee);
-                g.emit(format!("{indent}    {cf}(shared.clone());"));
+                g.emit(format!(
+                    "{indent}    {cf}(std::sync::Arc::clone(&shared));"
+                ));
             }
             _ => {}
         }
@@ -421,20 +428,20 @@ pub(crate) fn generate_anchor(program: &SemProgram) -> Result<Generated, String>
                         .map(|(k, _, v)| format!("{k}: {v}"))
                         .collect();
                     (
-                        format!("Arc<std::sync::Mutex<{sname}>>"),
-                        format!("Arc::new(std::sync::Mutex::new({sname} {{ {} }}))", inits.join(", ")),
+                        format!("std::sync::Mutex<{sname}>"),
+                        format!("std::sync::Mutex::new({sname} {{ {} }})", inits.join(", ")),
                     )
                 } else if let Some(bt) = &r.ty {
                     let rt = g.resolve_rust_ty(r.module, r.raw_ty.as_ref(), bt, false)?;
                     let v = default_expr(&rt);
                     (
-                        format!("Arc<std::sync::Mutex<{rt}>>"),
-                        format!("Arc::new(std::sync::Mutex::new({v}))"),
+                        format!("std::sync::Mutex<{rt}>"),
+                        format!("std::sync::Mutex::new({v})"),
                     )
                 } else {
                     (
-                        "Arc<std::sync::Mutex<()>>".to_string(),
-                        "Arc::new(std::sync::Mutex::new(()))".to_string(),
+                        "std::sync::Mutex<()>".to_string(),
+                        "std::sync::Mutex::new(())".to_string(),
                     )
                 }
             }
@@ -445,37 +452,37 @@ pub(crate) fn generate_anchor(program: &SemProgram) -> Result<Generated, String>
                         .map(|(k, _, v)| format!("{k}: {v}"))
                         .collect();
                     (
-                        format!("Arc<std::sync::RwLock<{sname}>>"),
-                        format!("Arc::new(std::sync::RwLock::new({sname} {{ {} }}))", inits.join(", ")),
+                        format!("std::sync::RwLock<{sname}>"),
+                        format!("std::sync::RwLock::new({sname} {{ {} }})", inits.join(", ")),
                     )
                 } else if let Some(bt) = &r.ty {
                     let rt = g.resolve_rust_ty(r.module, r.raw_ty.as_ref(), bt, false)?;
                     let v = default_expr(&rt);
                     (
-                        format!("Arc<std::sync::RwLock<{rt}>>"),
-                        format!("Arc::new(std::sync::RwLock::new({v}))"),
+                        format!("std::sync::RwLock<{rt}>"),
+                        format!("std::sync::RwLock::new({v})"),
                     )
                 } else {
                     (
-                        "Arc<std::sync::RwLock<()>>".to_string(),
-                        "Arc::new(std::sync::RwLock::new(()))".to_string(),
+                        "std::sync::RwLock<()>".to_string(),
+                        "std::sync::RwLock::new(())".to_string(),
                     )
                 }
             }
             ResKind::Condvar => (
-                "Arc<std::sync::Condvar>".to_string(),
-                "Arc::new(std::sync::Condvar::new())".to_string(),
+                "std::sync::Condvar".to_string(),
+                "std::sync::Condvar::new()".to_string(),
             ),
             ResKind::Semaphore => (
-                "Arc<crate::CountingSemaphore>".to_string(),
-                format!("Arc::new(crate::CountingSemaphore::new({}))", r.permits),
+                "crate::CountingSemaphore".to_string(),
+                format!("crate::CountingSemaphore::new({})", r.permits),
             ),
             ResKind::Channel => {
                 let bt = r.ty.as_ref().ok_or("channel resource without a base type")?;
                 let rt = g.resolve_rust_ty(r.module, r.raw_ty.as_ref(), bt, false)?;
                 (
-                    format!("Arc<crate::MpscChannel<{rt}>>"),
-                    format!("Arc::new(crate::MpscChannel::new({}))", r.capacity),
+                    format!("crate::MpscChannel<{rt}>"),
+                    format!("crate::MpscChannel::new({})", r.capacity),
                 )
             }
             ResKind::Var => {
@@ -490,8 +497,8 @@ pub(crate) fn generate_anchor(program: &SemProgram) -> Result<Generated, String>
                     None => default_expr(&rt),
                 };
                 (
-                    format!("Arc<std::sync::Mutex<{rt}>>"),
-                    format!("Arc::new(std::sync::Mutex::new({v}))"),
+                    format!("std::sync::Mutex<{rt}>"),
+                    format!("std::sync::Mutex::new({v})"),
                 )
             }
             ResKind::Atomic => {
@@ -503,16 +510,16 @@ pub(crate) fn generate_anchor(program: &SemProgram) -> Result<Generated, String>
                 };
                 match rt.as_str() {
                     "i64" => (
-                        "Arc<std::sync::atomic::AtomicI64>".to_string(),
-                        format!("Arc::new(std::sync::atomic::AtomicI64::new({v}))"),
+                        "std::sync::atomic::AtomicI64".to_string(),
+                        format!("std::sync::atomic::AtomicI64::new({v})"),
                     ),
                     "bool" => (
-                        "Arc<std::sync::atomic::AtomicBool>".to_string(),
-                        format!("Arc::new(std::sync::atomic::AtomicBool::new({v}))"),
+                        "std::sync::atomic::AtomicBool".to_string(),
+                        format!("std::sync::atomic::AtomicBool::new({v})"),
                     ),
                     _ => (
-                        format!("Arc<std::sync::Mutex<{rt}>>"),
-                        format!("Arc::new(std::sync::Mutex::new({v}))"),
+                        format!("std::sync::Mutex<{rt}>"),
+                        format!("std::sync::Mutex::new({v})"),
                     ),
                 }
             }
