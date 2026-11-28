@@ -1,19 +1,13 @@
-use concir_sem::eval::eval;
-use concir_sem::ids::{FrameId, FunctionId, HandleId, ResourceId, ScopeId, SlotRef, ThreadId};
-use concir_sem::monitor::MonitorConfig;
+use concir_sem::ids::{FrameId, FunctionId, ResourceId, SlotRef, ThreadId};
 use concir_sem::outcome::{
-    AnalysisBounds, BackendError, BackendResult, BoundaryEvent, BoundaryKind, Phase, StepLabel,
-    TransitionOrigin,
+    BackendError, BackendResult, StepLabel,
 };
-use concir_sem::program::{SemOp, SemProgram};
-use concir_sem::system::{
-    compare_values, BlockKind, BlockedRecord, Enabled, Predicate, Step, TransitionSystem,
-};
+use concir_sem::program::SemOp;
+use concir_sem::system::Step;
 use concir_sem::value::{within_type, Value};
 
 use super::state::{
-    BlockReason, FrameView, MachineState, MutexState, PendingSend, RetAddr, RwLockState,
-    ScopeState, ThreadState, ThreadStatus,
+    BlockReason, MachineState, MutexState, PendingSend, RwLockState,
 };
 
 

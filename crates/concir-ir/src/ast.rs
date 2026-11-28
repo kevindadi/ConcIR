@@ -526,6 +526,41 @@ pub struct ModeledUpdate {
     pub expr: String,
 }
 
+/// Explicit atomic memory ordering (`std::sync::atomic::Ordering`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub enum MemoryOrdering {
+    #[serde(alias = "relaxed", alias = "RELAXED")]
+    Relaxed,
+    #[serde(alias = "acquire", alias = "ACQUIRE")]
+    Acquire,
+    #[serde(alias = "release", alias = "RELEASE")]
+    Release,
+    #[serde(alias = "acq_rel", alias = "ACQ_REL", alias = "acqrel")]
+    AcqRel,
+    #[serde(alias = "seq_cst", alias = "SEQ_CST", alias = "seqcst")]
+    SeqCst,
+}
+
+impl MemoryOrdering {
+    pub fn rust_expr(self) -> &'static str {
+        match self {
+            MemoryOrdering::Relaxed => "std::sync::atomic::Ordering::Relaxed",
+            MemoryOrdering::Acquire => "std::sync::atomic::Ordering::Acquire",
+            MemoryOrdering::Release => "std::sync::atomic::Ordering::Release",
+            MemoryOrdering::AcqRel => "std::sync::atomic::Ordering::AcqRel",
+            MemoryOrdering::SeqCst => "std::sync::atomic::Ordering::SeqCst",
+        }
+    }
+
+    pub fn is_acquire_or_stronger(self) -> bool {
+        matches!(self, Self::Acquire | Self::AcqRel | Self::SeqCst)
+    }
+
+    pub fn is_release_or_stronger(self) -> bool {
+        matches!(self, Self::Release | Self::AcqRel | Self::SeqCst)
+    }
+}
+
 /// One CFG node: a `sid` plus a tagged [`Op`].
 ///
 /// JSON is flat: `{ "sid": "s1", "kind": "mutex_lock", "resource": "mtx" }`.
@@ -586,9 +621,19 @@ pub enum Op {
         req: Vec<String>,
     },
     #[serde(rename = "atomic_load")]
-    AtomicLoad { resource: String, dst: String },
+    AtomicLoad {
+        resource: String,
+        dst: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ordering: Option<MemoryOrdering>,
+    },
     #[serde(rename = "atomic_store")]
-    AtomicStore { resource: String, value: String },
+    AtomicStore {
+        resource: String,
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ordering: Option<MemoryOrdering>,
+    },
     #[serde(rename = "atomic_cas")]
     AtomicCas {
         resource: String,
@@ -597,6 +642,8 @@ pub enum Op {
         /// Pre-CAS snapshot of `resource` (old value), same type as the Atomic
         /// `base`. Not a Bool success flag. Success is `dst == expected`.
         dst: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ordering: Option<MemoryOrdering>,
     },
     #[serde(rename = "mutex_lock")]
     MutexLock { resource: String },

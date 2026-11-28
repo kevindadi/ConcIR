@@ -1,27 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use unipn::hln::{
-    state_key as hln_state_key, ControlToken, HlnFrame, HlnRetAddr, HlnScope, HlnState, HlnVal,
-    LockHoldMode, RwState, WaitTag,
+    ControlToken, HlnFrame, HlnRetAddr, HlnState, HlnVal, RwState, WaitTag,
 };
 use unipn::net::PlaceId;
 
 use concir_ir::fqn;
 use concir_sem::eval::{eval, LExpr, ValueStore};
 use concir_sem::ids::{FrameId, FunctionId, ResourceId, SlotId, SlotRef, ThreadId};
-use concir_sem::monitor::MonitorConfig;
 use concir_sem::outcome::{
-    location_of, AnalysisBounds, BackendError, BackendResult, BoundaryEvent, BoundaryKind, Phase,
+    BackendError, BackendResult, Phase,
     StepLabel, TransitionOrigin,
 };
-use concir_sem::program::{ResKind, SemOp, SemProgram, SlotClass};
-use concir_sem::system::{
-    compare_values, BlockKind, BlockedRecord, DoomState, DoomThread, DoomWait, Enabled,
-    InstanceState, Predicate, Step, TransitionSystem,
-};
+use concir_sem::program::ResKind;
 use concir_sem::value::{default_value, within_type, Value};
 
-use super::lower::{build, LoweredHlnNet, PlaceKey};
+use super::lower::PlaceKey;
 
 
 use super::UnipnEngine;

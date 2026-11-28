@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::OnceLock;
 
-use serde::{Deserialize, Serialize};
 
 use concir_ir::ast::Program;
 use concir_verify::contract::ContractSpec;
@@ -13,11 +11,11 @@ use crate::candidates::{
     CandidateProvider, LockOrderCompositeEnumerator, LockOrderEnumerator, NodeHistory,
     RepairContext,
 };
-use crate::patch::{self, function_hash, CirPatch, PatchChange, SourceRelation};
+use crate::patch::{self, function_hash, CirPatch};
 use crate::RepairOutcome;
 
 
-use super::{empty_report, effective_bounds, node_is_expandable, AppliedEdit, Counts, Node, NodeReport, AttemptReport, RepairStrategy, SearchConfig, SearchReport, TerminalFacts};
+use super::{empty_report, effective_bounds, AppliedEdit, Node, NodeReport, AttemptReport, RepairStrategy, SearchConfig, SearchReport, TerminalFacts};
 use super::program_fingerprint;
 
 pub fn run_search(program: &Program, spec: &ContractSpec, config: &SearchConfig) -> SearchReport {

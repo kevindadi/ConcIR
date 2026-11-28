@@ -1,6 +1,5 @@
-use concir_ir::ast::{BaseType, ComplexBaseType};
 use concir_sem::ids::{ModuleId, SlotRef};
-use concir_sem::program::{ResKind, SemFunction, SemOp};
+use concir_sem::program::SemOp;
 
 use crate::{child_tags, sanitize, Gen, Hole, TagRecord};
 
@@ -305,7 +304,11 @@ pub(crate) fn render_op(
             }
             g.emit(format!("                pc = {next};"));
         }
-        SemOp::AtomicLoad { resource, dst } => {
+        SemOp::AtomicLoad {
+            resource,
+            dst,
+            ordering: _,
+        } => {
             let rd = g.render_shared_read(*resource);
             match dst {
                 SlotRef::Local(i) => {
@@ -321,7 +324,11 @@ pub(crate) fn render_op(
             }
             g.emit(format!("                pc = {next};"));
         }
-        SemOp::AtomicStore { resource, value } => {
+        SemOp::AtomicStore {
+            resource,
+            value,
+            ordering: _,
+        } => {
             let e = g.render_expr(&mod_name, &func.name, sid, value);
             let w = g.render_shared_write(*resource, "__v");
             g.emit(format!("                {{ let __v = {e}; {w} }}"));
@@ -332,10 +339,12 @@ pub(crate) fn render_op(
             expected,
             desired,
             dst,
+            ordering,
         } => {
             let f = g.field(*resource);
             let ex = g.render_expr(&mod_name, &func.name, sid, expected);
             let de = g.render_expr(&mod_name, &func.name, sid, desired);
+            let ord_expr = ordering.rust_expr();
             if g.is_std_atomic(*resource) {
                 let assign = match dst {
                     SlotRef::Local(i) => format!("_l{i} = __old;"),
@@ -343,7 +352,7 @@ pub(crate) fn render_op(
                     SlotRef::Discard => "let _ = __old;".to_string(),
                 };
                 g.emit(format!(
-                    "                {{ let __old = match shared.{f}.compare_exchange({ex}, {de}, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {{ Ok(v) | Err(v) => v }}; {assign} }}"
+                    "                {{ let __old = match shared.{f}.compare_exchange({ex}, {de}, {ord_expr}, std::sync::atomic::Ordering::Relaxed) {{ Ok(v) | Err(v) => v }}; {assign} }}"
                 ));
             } else {
                 let assign = match dst {

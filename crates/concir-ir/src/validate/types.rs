@@ -110,7 +110,7 @@ fn check_exprs(
                     check_expr(expr, &env, None, false, &path, &loc, "E203", diags);
                 }
             }
-            Op::AtomicStore { resource, value } => {
+            Op::AtomicStore { resource, value, .. } => {
                 if let Some(ResType::Atomic(expected)) = resource_types.get(resource) {
                     check_expr(
                         value,
@@ -131,6 +131,7 @@ fn check_exprs(
                 expected,
                 desired,
                 dst,
+                ..
             } => {
                 if let Some(ResType::Atomic(ty)) = resource_types.get(resource) {
                     check_expr(expected, &env, Some(ty), false, &path, &loc, "E205", diags);

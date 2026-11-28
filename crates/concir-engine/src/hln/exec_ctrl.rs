@@ -1,27 +1,19 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use unipn::hln::{
-    state_key as hln_state_key, ControlToken, HlnFrame, HlnRetAddr, HlnScope, HlnState, HlnVal,
-    LockHoldMode, RwState, WaitTag,
+    ControlToken, HlnRetAddr, HlnScope, HlnState, WaitTag,
 };
 use unipn::net::PlaceId;
 
-use concir_ir::fqn;
-use concir_sem::eval::{eval, LExpr, ValueStore};
-use concir_sem::ids::{FrameId, FunctionId, ResourceId, SlotId, SlotRef, ThreadId};
-use concir_sem::monitor::MonitorConfig;
+use concir_sem::ids::{FunctionId, SlotRef};
 use concir_sem::outcome::{
-    location_of, AnalysisBounds, BackendError, BackendResult, BoundaryEvent, BoundaryKind, Phase,
-    StepLabel, TransitionOrigin,
+    location_of, BackendError, BackendResult, BoundaryEvent, BoundaryKind, Phase,
 };
-use concir_sem::program::{ResKind, SemOp, SemProgram, SlotClass};
-use concir_sem::system::{
-    compare_values, BlockKind, BlockedRecord, DoomState, DoomThread, DoomWait, Enabled,
-    InstanceState, Predicate, Step, TransitionSystem,
-};
-use concir_sem::value::{default_value, within_type, Value};
+use concir_sem::program::{SemOp, SlotClass};
+use concir_sem::system::Step;
+use concir_sem::value::{within_type, Value};
 
-use super::lower::{build, LoweredHlnNet, PlaceKey};
+use super::lower::PlaceKey;
 
 
 use super::state_ops::{hln_to_val, ret_dst, val_to_hln};
@@ -273,7 +265,7 @@ impl<'a> UnipnEngine<'a> {
                 next.vars.insert(resource.0 as usize, val_to_hln(&v));
                 self.advance_token(&mut next, tok.clone(), pc + 1)?;
             }
-            SemOp::AtomicLoad { resource, dst } => {
+            SemOp::AtomicLoad { resource, dst, .. } => {
                 let v = next
                     .vars
                     .get(&(resource.0 as usize))
@@ -288,7 +280,7 @@ impl<'a> UnipnEngine<'a> {
                 let fresh = fresh.clone();
                 self.advance_token(&mut next, fresh, pc + 1)?;
             }
-            SemOp::AtomicStore { resource, value } => {
+            SemOp::AtomicStore { resource, value, .. } => {
                 let v = self.eval(&next, frame, value, &at)?;
                 let ty = self.program.resource(*resource).ty.as_ref().unwrap();
                 if !within_type(&v, ty) {
@@ -302,6 +294,7 @@ impl<'a> UnipnEngine<'a> {
                 expected,
                 desired,
                 dst,
+                ..
             } => {
                 let exp = self.eval(&next, frame, expected, &at)?;
                 let des = self.eval(&next, frame, desired, &at)?;

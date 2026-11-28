@@ -4,12 +4,12 @@ use concir_ir::ast::{BaseType, ComplexBaseType};
 use concir_ir::expr::{BinOp, CmpOp};
 use concir_sem::eval::LExpr;
 use concir_sem::ids::{ModuleId, ResourceId, SlotRef};
-use concir_sem::program::{ResKind, SemProgram, SemTypeDef};
+use concir_sem::program::{ResKind, SemProgram};
 use concir_sem::value::Value;
 
 use crate::{
-    default_expr, has_large_array, program_needs_domain, render_lit, rust_ty, sanitize,
-    struct_key, Gen, Hole, SidLocation, TypeHole,
+    default_expr, has_large_array, render_lit, rust_ty, sanitize,
+    struct_key, Gen, Hole, TypeHole,
 };
 
 impl<'a> Gen<'a> {

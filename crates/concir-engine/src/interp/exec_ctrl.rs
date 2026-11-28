@@ -1,18 +1,15 @@
 use concir_sem::eval::eval;
 use concir_sem::ids::{FrameId, FunctionId, HandleId, ResourceId, ScopeId, SlotRef, ThreadId};
-use concir_sem::monitor::MonitorConfig;
 use concir_sem::outcome::{
-    AnalysisBounds, BackendError, BackendResult, BoundaryEvent, BoundaryKind, Phase, StepLabel,
+    BackendError, BackendResult, BoundaryEvent, BoundaryKind, Phase, StepLabel,
     TransitionOrigin,
 };
-use concir_sem::program::{SemOp, SemProgram};
-use concir_sem::system::{
-    compare_values, BlockKind, BlockedRecord, Enabled, Predicate, Step, TransitionSystem,
-};
+use concir_sem::program::SemOp;
+use concir_sem::system::Step;
 use concir_sem::value::{within_type, Value};
 
 use super::state::{
-    BlockReason, FrameView, MachineState, MutexState, PendingSend, RetAddr, RwLockState,
+    BlockReason, FrameView, MachineState, MutexState, RetAddr, RwLockState,
     ScopeState, ThreadState, ThreadStatus,
 };
 
@@ -415,7 +412,7 @@ impl<'a> Interpreter<'a> {
                 next.store.vars.insert(resource, v);
                 next.advance(tid);
             }
-            SemOp::AtomicLoad { resource, dst } => {
+            SemOp::AtomicLoad { resource, dst, .. } => {
                 let v = next.store.atomics.get(&resource).cloned().ok_or_else(|| {
                     BackendError::invalid("E900", format!("Atomic {resource} has no value"))
                 })?;
@@ -424,7 +421,7 @@ impl<'a> Interpreter<'a> {
                 }
                 next.advance(tid);
             }
-            SemOp::AtomicStore { resource, value } => {
+            SemOp::AtomicStore { resource, value, .. } => {
                 let v = self.eval(&next, fid, &value, &at)?;
                 let ty = self.program.resource(resource).ty.clone().unwrap();
                 if !within_type(&v, &ty) {
@@ -438,6 +435,7 @@ impl<'a> Interpreter<'a> {
                 expected,
                 desired,
                 dst,
+                ..
             } => {
                 let exp = self.eval(&next, fid, &expected, &at)?;
                 let des = self.eval(&next, fid, &desired, &at)?;

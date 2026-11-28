@@ -3,7 +3,7 @@ mod lower_decl;
 
 use std::collections::BTreeMap;
 
-use concir_ir::ast::{BaseType, Program};
+use concir_ir::ast::{BaseType, MemoryOrdering, Program};
 use concir_ir::fqn;
 use concir_ir::typedef::TypeEnv;
 
@@ -100,16 +100,19 @@ pub enum SemOp {
     AtomicLoad {
         resource: ResourceId,
         dst: SlotRef,
+        ordering: MemoryOrdering,
     },
     AtomicStore {
         resource: ResourceId,
         value: LExpr,
+        ordering: MemoryOrdering,
     },
     AtomicCas {
         resource: ResourceId,
         expected: LExpr,
         desired: LExpr,
         dst: SlotRef,
+        ordering: MemoryOrdering,
     },
     MutexLock {
         resource: ResourceId,

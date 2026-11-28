@@ -18,7 +18,7 @@
 //!    `contract_satisfied`):**
 //!    Verifies `BugKind::default_suite()` + any contract properties/preserved goals.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use unipn::analysis::obligations::BugKind;
@@ -27,15 +27,14 @@ use unipn::analysis::refinement::check_stuttering_refinement;
 use concir_ir::ast::Program;
 use crate::contract::{ContractSpec, PropertySpec};
 use crate::model_check::{verify_program, EngineKind};
-use concir_ir::fqn;
-use concir_engine::hln::UnipnEngine;
-use crate::req_check::{explore_req, ReqProgram};
+use crate::req_check::{explore_req, hln_to_value, ReqProgram};
 use concir_sem::ids::ThreadId;
 use concir_sem::outcome::{AnalysisBounds, Outcome, Phase};
-use concir_sem::program::{self, SemOp, SemProgram};
+use concir_sem::program::{self, ResKind, SemOp, SemProgram};
 use concir_sem::system::TransitionSystem;
-use concir_engine::hln::HlnState;
-use concir_ir::validate;
+use concir_sem::value::Value;
+use concir_engine::hln::{hln_to_val, HlnState};
+use concir_ir::{fqn, validate};
 
 pub const DESIGN_REFINEMENT_SCHEMA: &str = "concir-design-refinement/1";
 
@@ -44,6 +43,7 @@ pub struct DesignRefinementChecks {
     pub req_valid: bool,
     pub design_valid: bool,
     pub weak_simulation: bool,
+    pub state_gluing: bool,
     pub deadlock_free: bool,
     pub lock_divergence_free: bool,
     pub milestone_preservation: bool,
@@ -261,7 +261,11 @@ pub fn verify_design_refinement(
     let bfs = concir_engine::graph::explore_system(
         &engine,
         &bounds,
-        concir_engine::graph::ExploreOptions { stop_on_boundary_limit: false },
+        &concir_engine::graph::ExploreOptions {
+            stop_on_boundary_limit: false,
+            enable_por: false,
+            por_visibility: Default::default(),
+        },
     );
     if let Some(err) = bfs.init_error {
         let msg = match err {
@@ -399,11 +403,29 @@ pub fn verify_design_refinement(
         });
     }
 
-    let missing_milestones: Vec<String> = declared_milestones
+    let mut missing_milestones: Vec<String> = declared_milestones
         .iter()
         .filter(|m| !realized_set.contains(*m))
         .cloned()
         .collect();
+    missing_milestones.sort();
+
+    // 3b. Enforce state-gluing invariants across reachable matched milestone pairs.
+    let mut state_gluing = true;
+    if !req.gluing.is_empty() && stut.simulated {
+        if let Some(viol) = check_gluing_rules(
+            req,
+            &req_graph,
+            &sem,
+            &states,
+            &impl_edges,
+            &edge_names,
+        ) {
+            state_gluing = false;
+            violations.push(viol);
+        }
+    }
+
     let complete_exploration = !req_graph.truncated && !design_truncated;
     let milestone_preservation = if complete_exploration {
         missing_milestones.is_empty()
@@ -475,6 +497,7 @@ pub fn verify_design_refinement(
 
     let full_complete = complete_exploration && ver_report.complete;
     let any_fail = !stut.simulated
+        || !state_gluing
         || !stut.deadlocked_impl_states.is_empty()
         || !stut.lock_divergences.is_empty()
         || (complete_exploration && !missing_milestones.is_empty())
@@ -502,6 +525,7 @@ pub fn verify_design_refinement(
             req_valid: true,
             design_valid: true,
             weak_simulation: stut.simulated,
+            state_gluing,
             deadlock_free: stut.deadlocked_impl_states.is_empty(),
             lock_divergence_free: stut.lock_divergences.is_empty(),
             milestone_preservation,
@@ -515,4 +539,215 @@ pub fn verify_design_refinement(
         missing_milestones,
         violations,
     }
+}
+
+fn find_sem_resource(sem: &SemProgram, name: &str) -> Option<concir_sem::ids::ResourceId> {
+    let trimmed = name.trim();
+    if let Some((m, r)) = fqn::split_fqn(trimmed) {
+        for res in sem.resources() {
+            if sem.module_name(res.module) == m && res.name == r {
+                return Some(res.id);
+            }
+        }
+    }
+    sem.resources()
+        .iter()
+        .find(|r| r.name == trimmed)
+        .map(|r| r.id)
+}
+
+fn eval_gluing_atom(sem: &SemProgram, state: &HlnState, atom: &str) -> Result<Value, String> {
+    let t = atom.trim();
+    if t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
+        return eval_gluing_expr(sem, state, &t[1..t.len() - 1]);
+    }
+    if t == "true" {
+        return Ok(Value::Bool(true));
+    }
+    if t == "false" {
+        return Ok(Value::Bool(false));
+    }
+    if let Ok(i) = t.parse::<i64>() {
+        return Ok(Value::Int(i));
+    }
+    if let Some(inner) = t.strip_prefix("channel_len(").and_then(|s| s.strip_suffix(')')) {
+        let rid = find_sem_resource(sem, inner)
+            .ok_or_else(|| format!("unknown channel '{inner}' in gluing code_expr"))?;
+        let len = state
+            .channels
+            .get(&(rid.0 as usize))
+            .map(|q| q.len() as i64)
+            .unwrap_or(0);
+        return Ok(Value::Int(len));
+    }
+    let rid = find_sem_resource(sem, t)
+        .ok_or_else(|| format!("unknown resource '{t}' in gluing code_expr"))?;
+    let res = sem.resource(rid);
+    match res.kind {
+        ResKind::Var | ResKind::Atomic => state
+            .vars
+            .get(&(rid.0 as usize))
+            .map(hln_to_val)
+            .ok_or_else(|| format!("missing runtime value for resource '{t}'")),
+        ResKind::Semaphore => Ok(Value::Int(
+            state.semaphores.get(&(rid.0 as usize)).copied().unwrap_or(0),
+        )),
+        ResKind::Channel => Ok(Value::Int(
+            state
+                .channels
+                .get(&(rid.0 as usize))
+                .map(|q| q.len() as i64)
+                .unwrap_or(0),
+        )),
+        _ => Err(format!("resource '{t}' cannot be evaluated in gluing code_expr")),
+    }
+}
+
+fn eval_gluing_expr(sem: &SemProgram, state: &HlnState, expr: &str) -> Result<Value, String> {
+    let s = expr.trim();
+    // Split on top-level '+' or '-' from right to left.
+    let mut depth = 0i32;
+    for (idx, ch) in s.char_indices().rev() {
+        match ch {
+            ')' => depth += 1,
+            '(' => depth -= 1,
+            '+' | '-' if depth == 0 && idx > 0 => {
+                let lhs = eval_gluing_expr(sem, state, &s[..idx])?;
+                let rhs = eval_gluing_atom(sem, state, &s[idx + 1..])?;
+                return match (lhs, rhs) {
+                    (Value::Int(a), Value::Int(b)) => {
+                        Ok(Value::Int(if ch == '+' { a + b } else { a - b }))
+                    }
+                    _ => Err(format!("arithmetic gluing operator '{ch}' requires integers")),
+                };
+            }
+            _ => {}
+        }
+    }
+    eval_gluing_atom(sem, state, s)
+}
+
+fn check_gluing_rules(
+    req: &ReqProgram,
+    req_graph: &crate::req_check::ReqGraph,
+    sem: &SemProgram,
+    code_states: &[HlnState],
+    impl_edges: &[(usize, usize, Option<String>, usize)],
+    edge_names: &[String],
+) -> Option<DesignViolation> {
+    let mut impl_adj: Vec<Vec<(usize, Option<String>, usize)>> = vec![Vec::new(); code_states.len()];
+    for &(u, v, ref ms, tag) in impl_edges {
+        impl_adj[u].push((v, ms.clone(), tag));
+    }
+    let mut req_adj: Vec<Vec<(usize, Option<String>)>> = vec![Vec::new(); req_graph.states.len()];
+    for (u, v, ms, _) in &req_graph.edges {
+        req_adj[*u].push((*v, ms.clone()));
+    }
+
+    let check_pair = |req_idx: usize,
+                      code_idx: usize,
+                      milestone: Option<String>,
+                      trace_tags: &[usize]|
+     -> Option<DesignViolation> {
+        let r_state = &req_graph.states[req_idx];
+        let c_state = &code_states[code_idx];
+        for rule in &req.gluing {
+            let Some(&vid) = req_graph.lowered.var_ids.get(&rule.req_var) else {
+                return Some(DesignViolation {
+                    kind: "gluing_mismatch".into(),
+                    message: format!("gluing rule references unknown req_var '{}'", rule.req_var),
+                    witness_milestones: Vec::new(),
+                    failed_milestone: milestone,
+                    impl_trace: trace_tags
+                        .iter()
+                        .filter_map(|&t| edge_names.get(t).cloned())
+                        .collect(),
+                });
+            };
+            let req_val = r_state
+                .vars
+                .get(&vid)
+                .map(hln_to_value)
+                .unwrap_or(Value::Int(0));
+            let code_val = match eval_gluing_expr(sem, c_state, &rule.code_expr) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Some(DesignViolation {
+                        kind: "gluing_mismatch".into(),
+                        message: format!(
+                            "gluing rule '{} == {}' failed evaluation: {e}",
+                            rule.req_var, rule.code_expr
+                        ),
+                        witness_milestones: Vec::new(),
+                        failed_milestone: milestone,
+                        impl_trace: trace_tags
+                            .iter()
+                            .filter_map(|&t| edge_names.get(t).cloned())
+                            .collect(),
+                    });
+                }
+            };
+            if req_val != code_val {
+                let when = milestone
+                    .as_deref()
+                    .map(|m| format!("after milestone '{m}'"))
+                    .unwrap_or_else(|| "at initial state".to_string());
+                return Some(DesignViolation {
+                    kind: "gluing_mismatch".into(),
+                    message: format!(
+                        "state gluing invariant '{} == {}' violated {when}: N_req.{} = {}, N_code.({}) = {}",
+                        rule.req_var,
+                        rule.code_expr,
+                        rule.req_var,
+                        req_val.canonical(),
+                        rule.code_expr,
+                        code_val.canonical(),
+                    ),
+                    witness_milestones: milestone.iter().cloned().collect(),
+                    failed_milestone: milestone,
+                    impl_trace: trace_tags
+                        .iter()
+                        .filter_map(|&t| edge_names.get(t).cloned())
+                        .collect(),
+                });
+            }
+        }
+        None
+    };
+
+    if let Some(v) = check_pair(0, 0, None, &[]) {
+        return Some(v);
+    }
+
+    let mut visited: HashSet<(usize, usize)> = HashSet::from([(0usize, 0usize)]);
+    let mut queue: VecDeque<(usize, usize, Vec<usize>)> = VecDeque::from([(0usize, 0usize, Vec::new())]);
+    while let Some((c_idx, r_idx, path)) = queue.pop_front() {
+        for (c_next, ms_opt, tag) in &impl_adj[c_idx] {
+            match ms_opt {
+                None => {
+                    if visited.insert((*c_next, r_idx)) {
+                        let mut next_path = path.clone();
+                        next_path.push(*tag);
+                        queue.push_back((*c_next, r_idx, next_path));
+                    }
+                }
+                Some(m) => {
+                    for (r_next, r_ms) in &req_adj[r_idx] {
+                        if r_ms.as_deref() == Some(m.as_str()) {
+                            let mut next_path = path.clone();
+                            next_path.push(*tag);
+                            if let Some(v) = check_pair(*r_next, *c_next, Some(m.clone()), &next_path)
+                            {
+                                return Some(v);
+                            }
+                            if visited.insert((*c_next, *r_next)) {
+                                queue.push_back((*c_next, *r_next, next_path));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }

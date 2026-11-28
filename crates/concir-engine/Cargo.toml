@@ -7,3 +7,6 @@ edition.workspace = true
 concir-ir.workspace = true
 concir-sem.workspace = true
 unipn.workspace = true
+
+[lints]
+workspace = true

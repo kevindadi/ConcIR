@@ -412,9 +412,10 @@ fn mir_clean_codegen_emits_features_sync_var_atomics_and_enriched_map() {
     assert!(generated.cargo_toml.contains("cir_trace = []"));
 
     // 2. cir_trace.rs feature-gated EVENTS & SyncVar
-    assert!(generated.trace_rs.contains("#[cfg(feature = \"cir_trace\")]"));
-    assert!(generated.trace_rs.contains("pub struct SyncVar<T>"));
-    assert!(generated.trace_rs.contains("UnsafeCell<T>"));
+    let trace_rs = generated.trace_rs.as_deref().expect("mechanical trace_rs");
+    assert!(trace_rs.contains("#[cfg(feature = \"cir_trace\")]"));
+    assert!(trace_rs.contains("pub struct SyncVar<T>"));
+    assert!(trace_rs.contains("UnsafeCell<T>"));
 
     // 3. Shared fields use SyncVar, AtomicI64, AtomicBool (NO fake Mutex on Var/Atomic!)
     assert!(generated.main_rs.contains("Arc<crate::cir_trace::SyncVar<i64>>"));

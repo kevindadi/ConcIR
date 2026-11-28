@@ -1,3 +1,4 @@
+mod emit_anchor;
 mod emit_domain;
 mod emit_module;
 mod emit_stmt;
@@ -7,11 +8,59 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use concir_ir::ast::{BaseType, ComplexBaseType};
-use concir_ir::expr::{BinOp, CmpOp, Lit};
-use concir_sem::eval::LExpr;
-use concir_sem::ids::{ModuleId, ResourceId, SlotRef};
+use concir_ir::expr::Lit;
+use concir_sem::ids::ModuleId;
 use concir_sem::program::{ResKind, SemOp, SemProgram};
-use concir_sem::value::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodegenMode {
+    Anchor,
+    Mechanical,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoleRange {
+    #[serde(default)]
+    pub file: String,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FnHole {
+    pub id: String,
+    #[serde(default)]
+    pub module: String,
+    pub function: String,
+    #[serde(default)]
+    pub fqn: String,
+    #[serde(default)]
+    pub file: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protocol_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub req: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct O3Obligation {
+    pub id: String,
+    pub anchor_id: String,
+    #[serde(default)]
+    pub module: String,
+    pub function: String,
+    pub sid: String,
+    pub target_resource: String,
+    pub target_field: String,
+    pub expr: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub req: Vec<String>,
+}
 
 
 const TRACE_RUNTIME: &str = include_str!("../templates/cir_trace.rs");
@@ -65,14 +114,30 @@ pub struct TagRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodegenMap {
+    #[serde(default = "default_mode_str")]
+    pub mode: String,
     pub program: String,
     pub sids: BTreeMap<String, SidLocation>,
     pub holes: Vec<Hole>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hole_ranges: BTreeMap<String, HoleRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fn_holes: Vec<FnHole>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fn_hole_ranges: BTreeMap<String, HoleRange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_holes: Vec<TypeHole>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub type_hole_ranges: BTreeMap<String, HoleRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub o3_obligations: Vec<O3Obligation>,
     pub tags: Vec<TagRecord>,
     #[serde(default)]
     pub resources: Vec<CodegenResource>,
+}
+
+fn default_mode_str() -> String {
+    "mechanical".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,7 +149,7 @@ pub struct SidLocation {
 pub struct Generated {
     pub cargo_toml: String,
     pub main_rs: String,
-    pub trace_rs: String,
+    pub trace_rs: Option<String>,
     pub domain_rs: Option<String>,
     pub module_files: BTreeMap<String, String>,
     pub map: CodegenMap,
@@ -259,6 +324,17 @@ pub(crate) fn program_needs_domain(program: &SemProgram) -> bool {
 }
 
 pub fn generate(program: &SemProgram) -> Result<Generated, String> {
+    generate_with_mode(program, CodegenMode::Mechanical)
+}
+
+pub fn generate_with_mode(program: &SemProgram, mode: CodegenMode) -> Result<Generated, String> {
+    match mode {
+        CodegenMode::Anchor => emit_anchor::generate_anchor(program),
+        CodegenMode::Mechanical => generate_mechanical(program),
+    }
+}
+
+fn generate_mechanical(program: &SemProgram) -> Result<Generated, String> {
     let mut g = Gen::new(program);
     let needs_domain = program_needs_domain(program);
     let multi_file = program.module_names().len() > 1;
@@ -480,26 +556,33 @@ pub fn generate(program: &SemProgram) -> Result<Generated, String> {
     g.emit("}");
 
     let domain_rs = g.build_domain_rs()?;
+    let o3_obligations = emit_anchor::collect_o3_obligations(program, &mut g, false);
 
     let map = CodegenMap {
+        mode: "mechanical".to_string(),
         program: program_name(program),
         sids: g.sids.clone(),
         holes: g.holes.clone(),
+        hole_ranges: BTreeMap::new(),
+        fn_holes: Vec::new(),
+        fn_hole_ranges: BTreeMap::new(),
         type_holes: g.type_holes.clone(),
+        type_hole_ranges: BTreeMap::new(),
+        o3_obligations,
         tags: g.tags.clone(),
         resources: codegen_resources,
     };
     Ok(Generated {
         cargo_toml: cargo_toml(),
         main_rs: g.lines.join("\n") + "\n",
-        trace_rs: TRACE_RUNTIME.to_string(),
+        trace_rs: Some(TRACE_RUNTIME.to_string()),
         domain_rs,
         module_files,
         map,
     })
 }
 
-fn program_name(_program: &SemProgram) -> String {
+pub(crate) fn program_name(_program: &SemProgram) -> String {
     "generated".to_string()
 }
 
@@ -512,7 +595,9 @@ pub fn write_project(out_dir: &std::path::Path, generated: &Generated) -> std::i
     std::fs::create_dir_all(out_dir.join("src"))?;
     std::fs::write(out_dir.join("Cargo.toml"), &generated.cargo_toml)?;
     std::fs::write(out_dir.join("src/main.rs"), &generated.main_rs)?;
-    std::fs::write(out_dir.join("src/cir_trace.rs"), &generated.trace_rs)?;
+    if let Some(trace_rs) = &generated.trace_rs {
+        std::fs::write(out_dir.join("src/cir_trace.rs"), trace_rs)?;
+    }
     if let Some(domain_rs) = &generated.domain_rs {
         std::fs::write(out_dir.join("src/domain.rs"), domain_rs)?;
     }

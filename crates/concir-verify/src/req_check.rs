@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use serde::Serialize;
 use unipn::analysis::temporal::{
     check_ctl_graph, check_ltl_graph, explain_ctl, explain_ltl, CtlFormula, FairnessConstraint,
     LtlFormula,
@@ -17,7 +16,7 @@ use concir_ir::env::{NameEnv, Slot, SlotKind};
 use concir_ir::expr::{self, BinOp, CmpOp, Expr, Lit};
 pub use concir_ir::req_ir::{
     MilestoneSpec, ReqCheckReport, ReqDiagnostic, ReqProgram, ReqPropertyResult, ReqStep, RoleSpec,
-    StateVarSpec, REQ_CHECK_SCHEMA, REQ_IR_SCHEMA,
+    StateGluingRule, StateVarSpec, WitnessAnimation, WitnessStep, REQ_CHECK_SCHEMA, REQ_IR_SCHEMA,
 };
 use concir_sem::value::{default_value, from_json, within_type, Value};
 
@@ -297,6 +296,24 @@ pub fn validate_req_program(req: &ReqProgram) -> Vec<ReqDiagnostic> {
         }
     }
 
+    for (g_idx, rule) in req.gluing.iter().enumerate() {
+        let loc = Some(format!("gluing[{g_idx}]"));
+        if !var_types.contains_key(&rule.req_var) {
+            diags.push(diag(
+                "R040",
+                format!("gluing rule references unknown state_var '{}'", rule.req_var),
+                loc.clone(),
+            ));
+        }
+        if rule.code_expr.trim().is_empty() {
+            diags.push(diag(
+                "R041",
+                format!("gluing rule for '{}' must specify a non-empty code_expr", rule.req_var),
+                loc,
+            ));
+        }
+    }
+
     diags
 }
 
@@ -311,7 +328,7 @@ fn value_to_hln(v: &Value) -> HlnVal {
     }
 }
 
-fn hln_to_value(v: &HlnVal) -> Value {
+pub fn hln_to_value(v: &HlnVal) -> Value {
     match v {
         HlnVal::Bool(b) => Value::Bool(*b),
         HlnVal::Int(i) => Value::Int(*i),
@@ -474,6 +491,8 @@ pub struct LoweredReqHln {
     pub terminal_places: BTreeSet<PlaceId>,
     pub milestone_sites: BTreeMap<String, Vec<(usize, usize)>>,
     pub step_ids: BTreeMap<unipn::net::TransitionId, String>,
+    pub step_details:
+        BTreeMap<unipn::net::TransitionId, (String, String, String, String, Option<String>)>,
 }
 
 pub trait ReqProgramHln {
@@ -562,6 +581,10 @@ impl ReqProgramHln for ReqProgram {
             milestone_sites.entry(m.name.clone()).or_default();
         }
         let mut step_ids: BTreeMap<unipn::net::TransitionId, String> = BTreeMap::new();
+        let mut step_details: BTreeMap<
+            unipn::net::TransitionId,
+            (String, String, String, String, Option<String>),
+        > = BTreeMap::new();
         for (s_idx, step) in self.steps.iter().enumerate() {
             let r_idx = role_idx_of[&step.role];
             let src_pid = place_map[&(step.role.clone(), step.from_state.clone())];
@@ -583,6 +606,16 @@ impl ReqProgramHln for ReqProgram {
 
             let tid = builder.add_transition(format!("{}::{}", step.role, step.id), tr);
             step_ids.insert(tid, step.id.clone());
+            step_details.insert(
+                tid,
+                (
+                    step.id.clone(),
+                    step.role.clone(),
+                    step.from_state.clone(),
+                    step.to_state.clone(),
+                    step.milestone.clone(),
+                ),
+            );
 
             let guard = match &step.guard {
                 Some(g) => parse_guard_bool_expr(g, &env)?,
@@ -610,6 +643,7 @@ impl ReqProgramHln for ReqProgram {
             terminal_places,
             milestone_sites,
             step_ids,
+            step_details,
         })
     }
 }
@@ -621,6 +655,7 @@ pub struct ReqGraph {
     pub kripke_edges: Vec<(usize, usize, usize)>,
     pub deadlock_states: Vec<usize>,
     pub reached_milestones: BTreeSet<String>,
+    pub witness_animations: Vec<WitnessAnimation>,
     pub truncated: bool,
 }
 
@@ -664,10 +699,13 @@ pub fn explore_req(
     let mut kripke_edges = Vec::new();
     let mut deadlock_states = Vec::new();
     let mut reached_milestones = BTreeSet::new();
+    let mut preds: Vec<Option<(usize, WitnessStep)>> = Vec::new();
+    let mut first_milestone_witness: BTreeMap<String, (usize, WitnessStep)> = BTreeMap::new();
     let mut truncated = false;
 
     seen.insert(state_key(&lowered.initial), 0);
     states.push(lowered.initial.clone());
+    preds.push(None);
     let mut queue = VecDeque::from([0usize]);
 
     while let Some(idx) = queue.pop_front() {
@@ -686,7 +724,29 @@ pub fn explore_req(
             continue;
         }
 
-        for (tid, _bound_tid, next) in succs {
+        for (tid, bound_tid, next) in succs {
+            let (step_id, role, from_state, to_state, ms) = lowered
+                .step_details
+                .get(&tid)
+                .cloned()
+                .unwrap_or_else(|| {
+                    (
+                        format!("t{}", tid.index()),
+                        "role".to_string(),
+                        "?".to_string(),
+                        "?".to_string(),
+                        lowered.net.transition(tid).and_then(|t| t.kind.milestone.clone()),
+                    )
+                });
+            let w_step = WitnessStep {
+                step_id: step_id.clone(),
+                role,
+                instance: bound_tid.unwrap_or(0) as usize,
+                from_state,
+                to_state,
+                milestone: ms.clone(),
+            };
+
             let key = state_key(&next);
             let target = if let Some(&existing) = seen.get(&key) {
                 existing
@@ -698,25 +758,54 @@ pub fn explore_req(
                 let next_idx = states.len();
                 seen.insert(key, next_idx);
                 states.push(next);
+                preds.push(Some((idx, w_step.clone())));
                 queue.push_back(next_idx);
                 next_idx
             };
 
-            let ms = lowered
-                .net
-                .transition(tid)
-                .and_then(|t| t.kind.milestone.clone());
             if let Some(m) = &ms {
                 reached_milestones.insert(m.clone());
+                first_milestone_witness
+                    .entry(m.clone())
+                    .or_insert_with(|| (idx, w_step));
             }
-            let step_id = lowered
-                .step_ids
-                .get(&tid)
-                .cloned()
-                .unwrap_or_else(|| format!("t{}", tid.index()));
             let edge_id = edges.len();
             edges.push((idx, target, ms, step_id));
             kripke_edges.push((idx, target, edge_id));
+        }
+    }
+
+    let mut witness_animations = Vec::new();
+    for m in &req.milestones {
+        if let Some((src_idx, last_step)) = first_milestone_witness.get(&m.name) {
+            let mut trace = Vec::new();
+            let mut cur = *src_idx;
+            while let Some((prev, st)) = preds.get(cur).and_then(|x| x.as_ref()) {
+                trace.push(st.clone());
+                cur = *prev;
+            }
+            trace.reverse();
+            trace.push(last_step.clone());
+            let narrative = trace
+                .iter()
+                .map(|s| {
+                    let ms_tag = s
+                        .milestone
+                        .as_ref()
+                        .map(|ms| format!(" [milestone: {ms}]"))
+                        .unwrap_or_default();
+                    format!(
+                        "{}#{}: {} -> {}{}",
+                        s.role, s.instance, s.from_state, s.to_state, ms_tag
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            witness_animations.push(WitnessAnimation {
+                milestone: m.name.clone(),
+                steps: trace,
+                narrative,
+            });
         }
     }
 
@@ -727,6 +816,7 @@ pub fn explore_req(
         kripke_edges,
         deadlock_states,
         reached_milestones,
+        witness_animations,
         truncated,
     })
 }
@@ -1065,6 +1155,7 @@ pub fn check_req_program(
                 reachable_milestones: Vec::new(),
                 missing_milestones: Vec::new(),
                 deadlock_states: Vec::new(),
+                witness_animations: Vec::new(),
                 diagnostics,
                 properties: Vec::new(),
             };
@@ -1327,6 +1418,7 @@ pub fn check_req_program(
         reachable_milestones,
         missing_milestones,
         deadlock_states: graph.deadlock_states,
+        witness_animations: graph.witness_animations,
         diagnostics,
         properties,
     }
