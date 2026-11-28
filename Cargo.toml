@@ -23,8 +23,8 @@ workspace = true
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-unipn = { git = "https://github.com/kevindadi/UniPN", rev = "41f72fab646c009385162ea024102cac8d5c5b9e", default-features = false }
-unipn-transfer = { git = "https://github.com/kevindadi/UniPN", rev = "41f72fab646c009385162ea024102cac8d5c5b9e" }
+unipn = { git = "https://github.com/kevindadi/UniPN", rev = "c73da6e7c54dff932627584cea8d476aa7247b4d", default-features = false }
+unipn-transfer = { git = "https://github.com/kevindadi/UniPN", rev = "c73da6e7c54dff932627584cea8d476aa7247b4d" }
 concir-ir = { path = "crates/concir-ir" }
 concir-sem = { path = "crates/concir-sem" }
 concir-codegen = { path = "crates/concir-codegen" }
