@@ -165,3 +165,14 @@ fn conform_events_matches_rwlock_read_and_write_unlock_events() {
     let op_res = conform_events(&sem, &trace, false, false, true);
     assert_eq!(op_res.status, "conformant", "op_resource mode failed: {op_res:?}");
 }
+
+#[test]
+fn conform_rejects_empty_trace_on_non_empty_model() {
+    let sem = lowered();
+    let res = conform(&sem, &[]);
+    assert_eq!(res.status, "empty_trace", "{res:?}");
+    assert!(res.empty_trace);
+    assert!(res.prefix_conformant);
+    assert_eq!(res.coverage.sids_seen, 0);
+    assert!(res.coverage.sids_total >= 8);
+}

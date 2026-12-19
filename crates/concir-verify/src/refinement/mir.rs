@@ -20,7 +20,8 @@ use unipn::analysis::refinement::check_stuttering_refinement;
 
 use concir_ir::ast::Program;
 use concir_codegen::CodegenMap;
-use crate::contract::{ContractSpec, PredicateSpec, PreservedSpec};
+use crate::contract::{BeforeCompletionScope, ContractSpec, PredicateSpec, PreservedSpec, PropertySpec};
+use crate::contract::spec::{ActionSequenceMode, ActionStepSpec};
 use crate::model_check::explore;
 use concir_ir::fqn;
 use concir_engine::hln::{HlnState as NetState, RwState};
@@ -100,9 +101,23 @@ pub struct ImplTransition {
     #[serde(default)]
     pub hole_id: Option<String>,
     #[serde(default)]
+    pub completes_functions: Vec<String>,
+    #[serde(default)]
+    pub joins_functions: Vec<String>,
+    #[serde(default)]
     pub inputs: Vec<ImplArc>,
     #[serde(default)]
     pub outputs: Vec<ImplArc>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ImplLockHolder {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub function: String,
+    #[serde(default)]
+    pub held_locks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -115,7 +130,15 @@ pub struct ImplState {
     #[serde(default)]
     pub deadlock: bool,
     #[serde(default)]
-    pub held_locks: Vec<String>,
+    pub held_locks: Option<Vec<String>>,
+    #[serde(default)]
+    pub lock_holders: Option<Vec<ImplLockHolder>>,
+    #[serde(default)]
+    pub at_end_functions: Vec<String>,
+    #[serde(default)]
+    pub completed_functions: Vec<String>,
+    #[serde(default)]
+    pub completed_function_counts: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -165,6 +188,18 @@ pub struct ImplNet {
     pub purity_violations: Vec<ImplPurityViolation>,
     #[serde(default)]
     pub completed_functions: Vec<String>,
+    #[serde(default)]
+    pub extraction_warnings: Vec<String>,
+    #[serde(default)]
+    pub lock_attribution_complete: Option<bool>,
+    #[serde(default)]
+    pub single_instance_functions: Vec<String>,
+    #[serde(default)]
+    pub completion_semantics: Option<String>,
+    #[serde(default)]
+    pub tracked_functions: Vec<String>,
+    #[serde(default)]
+    pub completion_observable: Option<bool>,
 }
 
 // ──────────────────── Output Schema (`concir-refinement-report/1`) ────────────────────
@@ -212,12 +247,76 @@ pub struct RefinementViolation {
     pub expected_spec_ops: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefinementObligationResult {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub scope: String,
+    pub complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub req: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_states: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_edges: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counterexample_states: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backward_reachable_product_states: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_product_states: Option<usize>,
+}
+
+impl RefinementObligationResult {
+    #[allow(clippy::too_many_arguments)]
+    fn simple(
+        id: impl Into<String>,
+        kind: impl Into<String>,
+        status: impl Into<String>,
+        scope: impl Into<String>,
+        complete: bool,
+        req: Vec<String>,
+        evidence_ref: Option<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: kind.into(),
+            status: status.into(),
+            scope: scope.into(),
+            complete,
+            req,
+            evidence_ref,
+            detail: detail.into(),
+            witness_states: Vec::new(),
+            witness_edges: Vec::new(),
+            counterexample_states: Vec::new(),
+            backward_reachable_product_states: None,
+            total_product_states: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefinementReport {
     pub schema: String,
     pub outcome: String,
     pub relation: String,
     pub checks: RefinementChecks,
+    #[serde(default)]
+    pub check_statuses: BTreeMap<String, String>,
+    #[serde(default)]
+    pub obligation_results: Vec<RefinementObligationResult>,
+    #[serde(default)]
+    pub verification_scope: BTreeMap<String, String>,
+    #[serde(default)]
+    pub extraction_warnings: Vec<String>,
+    #[serde(default = "default_true")]
+    pub impl_net_valid: bool,
     pub spec_states: usize,
     pub impl_states: usize,
     pub violations: Vec<RefinementViolation>,
@@ -241,10 +340,13 @@ impl SyncAction {
     }
 }
 
+/// Thread lifecycle primitives that are projected to `tau` in the sync LTS
+/// (thread completion is enforced by `preserved_goals`).
+pub fn is_thread_lifecycle_op(op: &str) -> bool {
+    matches!(op, "spawn" | "join" | "scope")
+}
+
 /// Synchronization resource primitives forming $\Sigma_{\text{sync}}$.
-/// Thread lifecycle ops (`spawn`, `join`, `scope`) are projected to $\tau$
-/// so `std::thread::scope` vs `JoinHandle` is representation-independent, while
-/// thread completion is verified via `preserved_goals`.
 pub fn is_sync_resource_op(op: &str) -> bool {
     matches!(
         op,
@@ -428,6 +530,137 @@ pub fn verify_refinement_for_module(
     )
 }
 
+fn validate_impl_net(impl_net: &ImplNet) -> Vec<RefinementViolation> {
+    let mut errs = Vec::new();
+    let push_err = |errs: &mut Vec<RefinementViolation>, msg: String| {
+        errs.push(RefinementViolation {
+            obligation: "O2_refinement".to_string(),
+            kind: "invalid_impl_net".to_string(),
+            message: msg,
+            hole_id: None,
+            sid: None,
+            req_clauses: Vec::new(),
+            rust_span: None,
+            witness_trace: Vec::new(),
+            expected_spec_ops: Vec::new(),
+        });
+    };
+
+    if (impl_net.places.is_empty() && impl_net.states.is_empty()) || impl_net.transitions.is_empty()
+    {
+        push_err(
+            &mut errs,
+            format!(
+                "invalid or empty implementation net (places={}, states={}, transitions={})",
+                impl_net.places.len(),
+                impl_net.states.len(),
+                impl_net.transitions.len()
+            ),
+        );
+        return errs;
+    }
+
+    if !impl_net.places.is_empty() {
+        let place_ids: HashSet<usize> = impl_net.places.iter().map(|p| p.id).collect();
+        if impl_net.states.is_empty()
+            && impl_net.places.iter().all(|p| p.initial_tokens == 0)
+        {
+            push_err(
+                &mut errs,
+                "invalid implementation Petri net: initial marking has zero tokens".to_string(),
+            );
+        }
+        for tr in &impl_net.transitions {
+            for arc in tr.inputs.iter().chain(tr.outputs.iter()) {
+                if !place_ids.contains(&arc.place()) {
+                    push_err(
+                        &mut errs,
+                        format!(
+                            "transition '{}' (id={}) references non-existent place id {}",
+                            tr.name,
+                            tr.id,
+                            arc.place()
+                        ),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    if !impl_net.states.is_empty() {
+        let mut state_ids: HashSet<usize> = HashSet::new();
+        for s in &impl_net.states {
+            if !state_ids.insert(s.id) {
+                push_err(
+                    &mut errs,
+                    format!("duplicate implementation state id {}", s.id),
+                );
+                break;
+            }
+            if let Some(holders) = s.lock_holders.as_ref() {
+                let mut seen_iids: HashSet<&str> = HashSet::new();
+                for h in holders {
+                    if let Some(iid) = h.instance_id.as_deref().map(str::trim).filter(|id| !id.is_empty())
+                        && !seen_iids.insert(iid)
+                    {
+                        push_err(
+                            &mut errs,
+                            format!(
+                                "state {} contains duplicate lock_holders instance_id '{}'",
+                                s.id, iid
+                            ),
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        let initial_count = impl_net.states.iter().filter(|s| s.initial).count();
+        if initial_count != 1 {
+            push_err(
+                &mut errs,
+                format!(
+                    "implementation net must define exactly 1 initial state (found {initial_count})"
+                ),
+            );
+        }
+        let mut trans_ids: HashSet<usize> = HashSet::new();
+        for t in &impl_net.transitions {
+            if !trans_ids.insert(t.id) {
+                push_err(
+                    &mut errs,
+                    format!("duplicate implementation transition id {}", t.id),
+                );
+                break;
+            }
+        }
+        for edge in &impl_net.edges {
+            if !state_ids.contains(&edge.from) || !state_ids.contains(&edge.to) {
+                push_err(
+                    &mut errs,
+                    format!(
+                        "edge ({} -> {}) references non-existent implementation state id",
+                        edge.from, edge.to
+                    ),
+                );
+                break;
+            }
+            if !trans_ids.contains(&edge.transition) {
+                push_err(
+                    &mut errs,
+                    format!(
+                        "edge ({} -> {}) references non-existent transition id {}",
+                        edge.from, edge.to, edge.transition
+                    ),
+                );
+                break;
+            }
+        }
+    }
+    errs
+}
+
 /// Run branch-pruning stuttering refinement checking plus `O3_data_guard` source-level
 /// checks against `project_dir` when supplied (`--project-dir <DIR>`).
 pub fn verify_refinement_with_project(
@@ -465,6 +698,41 @@ pub fn verify_refinement_with_project(
         None => None,
     };
 
+    let mut extraction_warnings = impl_net.extraction_warnings.clone();
+    let structural_errs = validate_impl_net(impl_net);
+    if !structural_errs.is_empty() {
+        let mut check_statuses = BTreeMap::new();
+        check_statuses.insert("hole_purity".into(), "not_run".into());
+        check_statuses.insert("weak_simulation".into(), "fail".into());
+        check_statuses.insert("deadlock_free".into(), "not_run".into());
+        check_statuses.insert("lock_divergence_free".into(), "not_run".into());
+        check_statuses.insert("preserved_goals".into(), "not_run".into());
+        check_statuses.insert("data_guards".into(), "not_run".into());
+        let mut verification_scope = BTreeMap::new();
+        verification_scope.insert("impl_structural_valid".into(), "fail".into());
+        return Ok(RefinementReport {
+            schema: REFINEMENT_REPORT_SCHEMA.to_string(),
+            outcome: "invalid".to_string(),
+            relation: "stuttering_refinement".to_string(),
+            checks: RefinementChecks {
+                hole_purity: impl_net.purity_violations.is_empty(),
+                weak_simulation: false,
+                deadlock_free: false,
+                lock_divergence_free: false,
+                preserved_goals: false,
+                data_guards: false,
+            },
+            check_statuses,
+            obligation_results: Vec::new(),
+            verification_scope,
+            extraction_warnings,
+            impl_net_valid: false,
+            spec_states: 0,
+            impl_states: impl_net.states.len(),
+            violations: structural_errs,
+        });
+    }
+
     let bounds = contract
         .map(|c| AnalysisBounds::from(&c.bounds))
         .unwrap_or_default();
@@ -476,10 +744,16 @@ pub fn verify_refinement_with_project(
 
     // 2. Build (or explore) implementation LTS with canonicalized sync labels.
     let canon = ResourceCanonicalizer::new(&sem, codegen_map);
-    let (impl_lts, impl_truncated) = build_impl_lts(impl_net, &canon, module_scope.as_ref());
+    let (impl_lts, impl_truncated, impl_anomalies) =
+        build_impl_lts(impl_net, &canon, module_scope.as_ref());
     let any_truncated = impl_net.truncated || impl_truncated || spec_reach.truncated;
 
     let mut violations: Vec<RefinementViolation> = Vec::new();
+    let has_impl_anomalies = !impl_anomalies.is_empty();
+    for av in impl_anomalies {
+        extraction_warnings.push(av.message.clone());
+        violations.push(av);
+    }
 
     // ── Check 1: O1 Hole Purity ──
     let mut relevant_purity_violations = 0usize;
@@ -518,7 +792,8 @@ pub fn verify_refinement_with_project(
     let (weak_sim_violation, deadlock_violation, lock_div_violation) =
         run_unipn_refinement(&impl_lts, &spec_lts, spec_has_lock_tau_cycle, codegen_map);
 
-    let weak_simulation = weak_sim_violation.is_none();
+    let weak_sim_clean = weak_sim_violation.is_none();
+    let weak_simulation = weak_sim_clean && !has_impl_anomalies;
     if let Some(v) = weak_sim_violation {
         violations.push(v);
     }
@@ -566,13 +841,24 @@ pub fn verify_refinement_with_project(
         }
     }
 
-    // ── Check 4: Preserved Goals & Non-Triviality ──
-    let preserved_violations =
-        check_preserved_goals(&impl_lts, &spec_lts, impl_net, contract, module_scope.as_ref());
-    let preserved_goals = preserved_violations.is_empty();
+    // ── Check 4: Preserved Goals, Contract Obligations & Non-Triviality ──
+    let (preserved_violations, preserved_unknown, obligation_results, prop_unknown) =
+        check_preserved_goals_and_obligations(
+            &impl_lts,
+            &spec_lts,
+            impl_net,
+            &canon,
+            contract,
+            module_scope.as_ref(),
+            deadlock_free,
+            any_truncated,
+            &mut extraction_warnings,
+        );
+    let preserved_goals = preserved_violations.is_empty() && !preserved_unknown && !any_truncated;
     violations.extend(preserved_violations);
 
     // ── Check 5: O3 Data-Guard Obligations ──
+    let o3_ran = codegen_map.is_some() && project_dir.is_some();
     let o3_violations = match (codegen_map, project_dir) {
         (Some(cm), Some(dir)) => check_o3_obligations(cm, dir, module_filter),
         _ => Vec::new(),
@@ -580,20 +866,117 @@ pub fn verify_refinement_with_project(
     let data_guards = o3_violations.is_empty();
     violations.extend(o3_violations);
 
-    let all_pass = hole_purity
-        && weak_simulation
-        && deadlock_free
-        && lock_divergence_free
-        && preserved_goals
-        && data_guards;
+    let mut check_statuses = BTreeMap::new();
+    check_statuses.insert(
+        "hole_purity".into(),
+        if hole_purity { "pass" } else { "fail" }.into(),
+    );
+    check_statuses.insert(
+        "weak_simulation".into(),
+        if !weak_sim_clean {
+            "fail"
+        } else if has_impl_anomalies || any_truncated {
+            "unknown"
+        } else {
+            "pass"
+        }
+        .into(),
+    );
+    check_statuses.insert(
+        "deadlock_free".into(),
+        if !deadlock_free {
+            "fail"
+        } else if any_truncated {
+            "unknown"
+        } else {
+            "pass"
+        }
+        .into(),
+    );
+    check_statuses.insert(
+        "lock_divergence_free".into(),
+        if !lock_divergence_free {
+            "fail"
+        } else if any_truncated {
+            "unknown"
+        } else {
+            "pass"
+        }
+        .into(),
+    );
+    check_statuses.insert(
+        "preserved_goals".into(),
+        if !preserved_goals && !preserved_unknown {
+            "fail"
+        } else if preserved_unknown || any_truncated {
+            "unknown"
+        } else {
+            "pass"
+        }
+        .into(),
+    );
+    check_statuses.insert(
+        "data_guards".into(),
+        if !o3_ran {
+            "not_run"
+        } else if data_guards {
+            "pass"
+        } else {
+            "fail"
+        }
+        .into(),
+    );
 
-    let outcome = if !all_pass {
+    let has_hard_fail = !hole_purity
+        || !weak_sim_clean
+        || !deadlock_free
+        || !lock_divergence_free
+        || violations
+            .iter()
+            .any(|v| v.kind == "missing_preserved_goal" || v.kind == "contract_property_failed")
+        || (o3_ran && !data_guards);
+
+    let outcome = if has_hard_fail {
         "fail"
-    } else if any_truncated {
+    } else if any_truncated || has_impl_anomalies || preserved_unknown || prop_unknown {
         "unknown"
     } else {
         "pass"
     };
+
+    let mut verification_scope = BTreeMap::new();
+    verification_scope.insert("o1_hole_purity".into(), "impl_checked".into());
+    verification_scope.insert("o2_weak_simulation_deadlock".into(), "impl_checked".into());
+    verification_scope.insert(
+        "preserved_goals".into(),
+        if contract.is_some_and(|c| !c.preserved.is_empty()) {
+            "impl_checked".into()
+        } else {
+            "no_preserved_clauses_in_contract".into()
+        },
+    );
+    let prop_scope_label = if contract.is_none_or(|c| c.properties.is_empty()) {
+        "none"
+    } else if obligation_results
+        .iter()
+        .any(|o| !o.kind.starts_with("preserved_") && o.scope == "impl")
+    {
+        if obligation_results
+            .iter()
+            .any(|o| !o.kind.starts_with("preserved_") && o.scope == "model_only")
+        {
+            "partial_impl_checked"
+        } else {
+            "impl_checked"
+        }
+    } else {
+        "model_only_not_checked_on_impl"
+    };
+    verification_scope.insert("contract_temporal_properties".into(), prop_scope_label.into());
+    verification_scope.insert(
+        "o3_data_guards".into(),
+        if o3_ran { "impl_checked" } else { "not_run" }.into(),
+    );
 
     Ok(RefinementReport {
         schema: REFINEMENT_REPORT_SCHEMA.to_string(),
@@ -607,6 +990,11 @@ pub fn verify_refinement_with_project(
             preserved_goals,
             data_guards,
         },
+        check_statuses,
+        obligation_results,
+        verification_scope,
+        extraction_warnings,
+        impl_net_valid: true,
         spec_states: spec_lts.num_states,
         impl_states: impl_lts.num_states,
         violations,
@@ -1022,14 +1410,14 @@ impl ResourceCanonicalizer {
         }
     }
 
-    fn canonicalize(&self, raw: &str) -> String {
+    fn canonicalize_checked(&self, raw: &str) -> Result<String, Vec<String>> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return String::new();
+            return Ok(String::new());
         }
         // 1. Exact spec FQN match.
         if self.spec_fqns.iter().any(|f| f == trimmed) {
-            return trimmed.to_string();
+            return Ok(trimmed.to_string());
         }
         // 2. Codegen field name match (exact or substring like `shared.r_main__m`).
         for (field, fqn_str) in &self.field_to_fqn {
@@ -1038,11 +1426,11 @@ impl ResourceCanonicalizer {
                 || trimmed.ends_with(&format!("::{field}"))
                 || trimmed.contains(field)
             {
-                return fqn_str.clone();
+                return Ok(fqn_str.clone());
             }
         }
-        // 3. Suffix match on short resource name (unambiguous).
-        let short_matches: Vec<&String> = self
+        // 3. Suffix match on short resource name (must be unambiguous).
+        let short_matches: Vec<String> = self
             .spec_fqns
             .iter()
             .filter(|f| {
@@ -1052,12 +1440,21 @@ impl ResourceCanonicalizer {
                     || trimmed.ends_with(&format!("::{short}"))
                     || trimmed.ends_with(&format!("__{short}"))
             })
+            .cloned()
             .collect();
         if short_matches.len() == 1 {
-            return short_matches[0].clone();
+            return Ok(short_matches[0].clone());
+        }
+        if short_matches.len() > 1 {
+            return Err(short_matches);
         }
         // 4. Fallback: preserve raw name so unauthorized resources remain distinct.
-        trimmed.to_string()
+        Ok(trimmed.to_string())
+    }
+
+    fn canonicalize(&self, raw: &str) -> String {
+        self.canonicalize_checked(raw)
+            .unwrap_or_else(|_| raw.trim().to_string())
     }
 }
 
@@ -1333,11 +1730,108 @@ fn classify_spec_edge(
 
 // ──────────────────── Impl LTS Construction ────────────────────
 
+enum ClassifiedImplEdge {
+    Obs(SyncAction),
+    Tau,
+}
+
+fn classify_impl_transition(
+    tr: &ImplTransition,
+    canon: &ResourceCanonicalizer,
+    module_scope: Option<&ModuleScope>,
+    seen_anomalies: &mut BTreeSet<(String, String)>,
+    anomalies: &mut Vec<RefinementViolation>,
+) -> ClassifiedImplEdge {
+    let op_trimmed = tr.op.trim();
+    if op_trimmed.is_empty() || op_trimmed == "tau" || is_thread_lifecycle_op(op_trimmed) {
+        return ClassifiedImplEdge::Tau;
+    }
+    if !is_sync_resource_op(op_trimmed) {
+        let key = ("unknown_sync_op".to_string(), format!("{}:{}", tr.op, tr.name));
+        if seen_anomalies.insert(key) {
+            anomalies.push(RefinementViolation {
+                obligation: "O2_refinement".to_string(),
+                kind: "unknown_sync_op".to_string(),
+                message: format!(
+                    "unrecognized synchronization operation '{}' on transition '{}' (refusing silent tau erasure)",
+                    tr.op, tr.name
+                ),
+                hole_id: tr.hole_id.clone(),
+                sid: None,
+                req_clauses: Vec::new(),
+                rust_span: tr.span.clone(),
+                witness_trace: Vec::new(),
+                expected_spec_ops: Vec::new(),
+            });
+        }
+        return ClassifiedImplEdge::Tau;
+    }
+    if !tr.observable {
+        return ClassifiedImplEdge::Tau;
+    }
+    let res = match tr.resource.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_r) => match canon.canonicalize_checked(raw_r) {
+            Ok(r) => r,
+            Err(cands) => {
+                let key = ("ambiguous_resource".to_string(), raw_r.to_string());
+                if seen_anomalies.insert(key) {
+                    anomalies.push(RefinementViolation {
+                        obligation: "O2_refinement".to_string(),
+                        kind: "ambiguous_resource_mapping".to_string(),
+                        message: format!(
+                            "ambiguous resource '{}' on op '{}' matches multiple spec resources [{}]",
+                            raw_r,
+                            tr.op,
+                            cands.join(", ")
+                        ),
+                        hole_id: tr.hole_id.clone(),
+                        sid: None,
+                        req_clauses: Vec::new(),
+                        rust_span: tr.span.clone(),
+                        witness_trace: Vec::new(),
+                        expected_spec_ops: Vec::new(),
+                    });
+                }
+                raw_r.to_string()
+            }
+        },
+        None => {
+            let key = ("missing_resource".to_string(), format!("{}:{}", tr.op, tr.name));
+            if seen_anomalies.insert(key) {
+                anomalies.push(RefinementViolation {
+                    obligation: "O2_refinement".to_string(),
+                    kind: "missing_resource_mapping".to_string(),
+                    message: format!(
+                        "observable synchronization operation '{}' on transition '{}' is missing its target resource mapping",
+                        tr.op, tr.name
+                    ),
+                    hole_id: tr.hole_id.clone(),
+                    sid: None,
+                    req_clauses: Vec::new(),
+                    rust_span: tr.span.clone(),
+                    witness_trace: Vec::new(),
+                    expected_spec_ops: Vec::new(),
+                });
+            }
+            return ClassifiedImplEdge::Tau;
+        }
+    };
+    let keep = module_scope.map_or(true, |sc| sc.impl_edge_in_scope(&res, tr.fn_def_path.as_deref()));
+    if keep {
+        ClassifiedImplEdge::Obs(SyncAction {
+            op: tr.op.clone(),
+            resource: res,
+        })
+    } else {
+        ClassifiedImplEdge::Tau
+    }
+}
+
 fn build_impl_lts(
     impl_net: &ImplNet,
     canon: &ResourceCanonicalizer,
     module_scope: Option<&ModuleScope>,
-) -> (Lts, bool) {
+) -> (Lts, bool, Vec<RefinementViolation>) {
     if impl_net.states.is_empty() && !impl_net.places.is_empty() {
         return explore_impl_petri_net(impl_net, canon, module_scope);
     }
@@ -1357,6 +1851,8 @@ fn build_impl_lts(
     let mut deadlock = vec![false; n];
     let mut terminal = vec![false; n];
     let mut holds_lock = vec![false; n];
+    let mut anomalies = Vec::new();
+    let mut seen_anomalies: BTreeSet<(String, String)> = BTreeSet::new();
     let mut initial = 0usize;
 
     for (i, st) in impl_net.states.iter().enumerate() {
@@ -1365,7 +1861,11 @@ fn build_impl_lts(
         }
         deadlock[i] = st.deadlock;
         terminal[i] = st.terminal;
-        holds_lock[i] = !st.held_locks.is_empty();
+        holds_lock[i] = st.held_locks.as_ref().is_some_and(|h| !h.is_empty())
+            || st
+                .lock_holders
+                .as_ref()
+                .is_some_and(|hs| hs.iter().any(|h| !h.held_locks.is_empty()));
     }
 
     for edge in &impl_net.edges {
@@ -1381,25 +1881,12 @@ fn build_impl_lts(
             hole_id: t.and_then(|tr| tr.hole_id.clone()),
         };
         if let Some(tr) = t {
-            if tr.observable && is_sync_resource_op(&tr.op) {
-                let res = tr
-                    .resource
-                    .as_deref()
-                    .map(|r| canon.canonicalize(r))
-                    .unwrap_or_default();
-                let keep = module_scope
-                    .map_or(true, |sc| sc.impl_edge_in_scope(&res, tr.fn_def_path.as_deref()));
-                if keep {
-                    obs_edges[u].push((
-                        SyncAction {
-                            op: tr.op.clone(),
-                            resource: res,
-                        },
-                        v,
-                        meta,
-                    ));
+            match classify_impl_transition(tr, canon, module_scope, &mut seen_anomalies, &mut anomalies) {
+                ClassifiedImplEdge::Obs(act) => {
+                    obs_edges[u].push((act, v, meta));
                     continue;
                 }
+                ClassifiedImplEdge::Tau => {}
             }
         }
         tau_edges[u].push((v, meta));
@@ -1416,6 +1903,7 @@ fn build_impl_lts(
             holds_lock,
         },
         false,
+        anomalies,
     )
 }
 
@@ -1425,7 +1913,7 @@ fn explore_impl_petri_net(
     impl_net: &ImplNet,
     canon: &ResourceCanonicalizer,
     module_scope: Option<&ModuleScope>,
-) -> (Lts, bool) {
+) -> (Lts, bool, Vec<RefinementViolation>) {
     const MAX_IMPL_STATES: usize = 50_000;
 
     let place_idx: HashMap<usize, usize> = impl_net
@@ -1459,6 +1947,8 @@ fn explore_impl_petri_net(
     let mut holds_lock: Vec<bool> = Vec::new();
     let mut queue = VecDeque::new();
     let mut truncated = false;
+    let mut anomalies = Vec::new();
+    let mut seen_anomalies: BTreeSet<(String, String)> = BTreeSet::new();
 
     marking_to_id.insert(init_marking.clone(), 0);
     markings.push(init_marking.clone());
@@ -1525,28 +2015,9 @@ fn explore_impl_petri_net(
                 span: tr.span.clone(),
                 hole_id: tr.hole_id.clone(),
             };
-            if tr.observable && is_sync_resource_op(&tr.op) {
-                let res = tr
-                    .resource
-                    .as_deref()
-                    .map(|r| canon.canonicalize(r))
-                    .unwrap_or_default();
-                let keep = module_scope
-                    .map_or(true, |sc| sc.impl_edge_in_scope(&res, tr.fn_def_path.as_deref()));
-                if keep {
-                    obs_edges[u].push((
-                        SyncAction {
-                            op: tr.op.clone(),
-                            resource: res,
-                        },
-                        v,
-                        meta,
-                    ));
-                } else {
-                    tau_edges[u].push((v, meta));
-                }
-            } else {
-                tau_edges[u].push((v, meta));
+            match classify_impl_transition(tr, canon, module_scope, &mut seen_anomalies, &mut anomalies) {
+                ClassifiedImplEdge::Obs(act) => obs_edges[u].push((act, v, meta)),
+                ClassifiedImplEdge::Tau => tau_edges[u].push((v, meta)),
             }
         }
 
@@ -1579,6 +2050,7 @@ fn explore_impl_petri_net(
             holds_lock,
         },
         truncated,
+        anomalies,
     )
 }
 
@@ -2032,65 +2504,2165 @@ fn collect_preserved_functions(pred: &PredicateSpec, out: &mut BTreeSet<String>)
                 collect_preserved_functions(p, out);
             }
         }
-        PredicateSpec::Not { .. } => {}
+        PredicateSpec::Not { predicate } => {
+            collect_preserved_functions(predicate, out);
+        }
         _ => {}
     }
 }
 
-fn matches_completed_function(required: &str, completed: &[String]) -> bool {
-    let short = required.rsplit("::").next().unwrap_or(required);
-    let cf_short = format!("cf_{}", sanitize_ident(short));
-    completed.iter().any(|c| {
-        c == required
-            || c == short
-            || c == &cf_short
-            || c.ends_with(&format!("::{short}"))
-            || c.ends_with(&format!("::{cf_short}"))
-    })
+#[cfg(test)]
+fn completed_entry_matches(required: &str, candidate: &str) -> bool {
+    completed_entry_matches_ext(required, candidate, "")
 }
 
-fn check_preserved_goals(
-    impl_lts: &Lts,
-    spec_lts: &Lts,
-    impl_net: &ImplNet,
-    contract: Option<&ContractSpec>,
-    module_scope: Option<&ModuleScope>,
-) -> Vec<RefinementViolation> {
-    let mut violations = Vec::new();
+fn completed_entry_matches_ext(required: &str, candidate: &str, crate_name: &str) -> bool {
+    if candidate == required {
+        return true;
+    }
+    let req_parts: Vec<&str> = required.split("::").filter(|s| !s.is_empty()).collect();
+    if req_parts.len() >= 2 {
+        let mod_part = req_parts[req_parts.len() - 2];
+        let fn_part = req_parts[req_parts.len() - 1];
+        let cf_fn = format!("cf_{}", sanitize_ident(fn_part));
+        let qualified = format!("{mod_part}::{fn_part}");
+        let qualified_cf = format!("{mod_part}::{cf_fn}");
+        if candidate == qualified
+            || candidate == qualified_cf
+            || candidate.ends_with(&format!("::{qualified}"))
+            || candidate.ends_with(&format!("::{qualified_cf}"))
+        {
+            return true;
+        }
+        if mod_part == "main" {
+            let cand_parts: Vec<&str> = candidate.split("::").filter(|s| !s.is_empty()).collect();
+            if cand_parts.len() == 1 && (cand_parts[0] == fn_part || cand_parts[0] == cf_fn) {
+                return true;
+            }
+            if cand_parts.len() == 2
+                && (cand_parts[0] == "main"
+                    || cand_parts[0] == "cir_generated"
+                    || (!crate_name.is_empty() && cand_parts[0] == crate_name))
+                && (cand_parts[1] == fn_part || cand_parts[1] == cf_fn)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    let cf_short = format!("cf_{}", sanitize_ident(required));
+    candidate == required
+        || candidate == cf_short
+        || candidate.ends_with(&format!("::{required}"))
+        || candidate.ends_with(&format!("::{cf_short}"))
+}
 
-    if let Some(c) = contract {
-        let mut required_fns = BTreeSet::new();
-        for p in &c.preserved {
-            match p {
-                PreservedSpec::Reachable { goal, .. } => {
-                    collect_preserved_functions(goal, &mut required_fns);
+fn predicate_uses_completed_functions(pred: &PredicateSpec) -> bool {
+    match pred {
+        PredicateSpec::FunctionCompleted { .. }
+        | PredicateSpec::FunctionCompletedAtLeast { .. } => true,
+        PredicateSpec::And { predicates } | PredicateSpec::Or { predicates } => {
+            predicates.iter().any(predicate_uses_completed_functions)
+        }
+        PredicateSpec::Not { predicate } => predicate_uses_completed_functions(predicate),
+        _ => false,
+    }
+}
+
+fn is_positive_single_fn_or_disjunction(pred: &PredicateSpec) -> bool {
+    match pred {
+        PredicateSpec::FunctionCompleted { .. } => true,
+        PredicateSpec::FunctionCompletedAtLeast { n, .. } => *n <= 1,
+        PredicateSpec::Or { predicates } => {
+            !predicates.is_empty() && predicates.iter().all(is_positive_single_fn_or_disjunction)
+        }
+        _ => false,
+    }
+}
+
+fn push_unique_warning(warnings: &mut Vec<String>, msg: impl Into<String>) {
+    let m = msg.into();
+    if !warnings.contains(&m) {
+        warnings.push(m);
+    }
+}
+
+fn canonical_lock_set(locks: &[String], canon: &ResourceCanonicalizer) -> BTreeSet<String> {
+    locks
+        .iter()
+        .map(|l| canon.canonicalize(l))
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+#[derive(Debug, Clone, Default)]
+struct StateLockAttribution {
+    instance_holders: Option<Vec<ImplLockHolder>>,
+    fn_upper_bounds: Option<BTreeMap<String, BTreeSet<String>>>,
+}
+
+impl StateLockAttribution {
+    fn none() -> Self {
+        Self {
+            instance_holders: None,
+            fn_upper_bounds: None,
+        }
+    }
+}
+
+/// Resolve per-state per-instance lock attribution (`instance_holders`) ONLY when explicitly
+/// provided (`lock_holders` with valid IDs) or certified by `single_instance_functions`.
+/// Separately compute sound per-function lock-set upper bounds (`fn_upper_bounds`) when
+/// transitions are completely attributed by `fn_def_path` without conflicts.
+fn resolve_state_lock_holders(
+    impl_net: &ImplNet,
+    canon: &ResourceCanonicalizer,
+) -> Vec<StateLockAttribution> {
+    let n = impl_net.states.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if impl_net.lock_attribution_complete == Some(false) {
+        return vec![StateLockAttribution::none(); n];
+    }
+
+    let is_certified_single = |fn_name: &str| -> bool {
+        impl_net
+            .single_instance_functions
+            .iter()
+            .any(|sf| completed_entry_matches_ext(fn_name, sf, &impl_net.crate_name))
+    };
+
+    let mut inferred_upper: Vec<Option<BTreeMap<String, BTreeSet<String>>>> = vec![None; n];
+    let state_idx_by_id: HashMap<usize, usize> = impl_net
+        .states
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id, i))
+        .collect();
+    let trans_by_id: HashMap<usize, &ImplTransition> =
+        impl_net.transitions.iter().map(|t| (t.id, t)).collect();
+
+    if let Some(init_idx) = impl_net.states.iter().position(|s| s.initial) {
+        let mut adj: Vec<Vec<(usize, Option<&ImplTransition>)>> = vec![Vec::new(); n];
+        for e in &impl_net.edges {
+            if let (Some(&u), Some(&v)) = (state_idx_by_id.get(&e.from), state_idx_by_id.get(&e.to)) {
+                adj[u].push((v, trans_by_id.get(&e.transition).copied()));
+            }
+        }
+        type HolderState = BTreeMap<String, BTreeMap<String, usize>>;
+        let mut visited: Vec<Option<HolderState>> = vec![None; n];
+        let mut invalid_states = vec![false; n];
+        let mut queue = VecDeque::new();
+        visited[init_idx] = Some(BTreeMap::new());
+        queue.push_back(init_idx);
+
+        while let Some(u) = queue.pop_front() {
+            let cur_invalid = invalid_states[u];
+            let Some(cur_map) = visited[u].clone() else {
+                continue;
+            };
+            for &(v, opt_tr) in &adj[u] {
+                let mut next_invalid = cur_invalid;
+                let mut next_map = cur_map.clone();
+                if !next_invalid
+                    && let Some(tr) = opt_tr
+                {
+                    let is_acq = matches!(
+                        tr.op.as_str(),
+                        "mutex_lock" | "rwlock_read_lock" | "rwlock_write_lock"
+                    );
+                    let is_rel = matches!(
+                        tr.op.as_str(),
+                        "mutex_unlock" | "rwlock_read_unlock" | "rwlock_write_unlock"
+                    );
+                    if is_acq || is_rel {
+                        let fn_name = tr
+                            .fn_def_path
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let res_raw = tr.resource.as_deref().map(str::trim).unwrap_or("");
+                        let res_canon = if res_raw.is_empty() {
+                            String::new()
+                        } else {
+                            canon.canonicalize(res_raw)
+                        };
+                        if fn_name.is_empty() || res_canon.is_empty() {
+                            next_invalid = true;
+                        } else if is_acq {
+                            *next_map
+                                .entry(fn_name.to_string())
+                                .or_default()
+                                .entry(res_canon)
+                                .or_insert(0) += 1;
+                        } else {
+                            let mut removed = false;
+                            if let Some(rmap) = next_map.get_mut(fn_name) {
+                                if let Some(cnt) = rmap.get_mut(&res_canon)
+                                    && *cnt > 0
+                                {
+                                    *cnt -= 1;
+                                    removed = true;
+                                    if *cnt == 0 {
+                                        rmap.remove(&res_canon);
+                                    }
+                                }
+                                if rmap.is_empty() {
+                                    next_map.remove(fn_name);
+                                }
+                            }
+                            if !removed {
+                                next_invalid = true;
+                            }
+                        }
+                    }
                 }
-                PreservedSpec::Always { invariant, .. } => {
-                    collect_preserved_functions(invariant, &mut required_fns);
+                match &visited[v] {
+                    None => {
+                        visited[v] = Some(next_map);
+                        invalid_states[v] = next_invalid;
+                        queue.push_back(v);
+                    }
+                    Some(existing) => {
+                        if next_invalid || *existing != next_map {
+                            invalid_states[v] = true;
+                        }
+                    }
                 }
             }
         }
-        for func in required_fns {
-            if let Some(scope) = module_scope {
-                if !scope.fn_in_scope(&func) {
+
+        for (i, st) in impl_net.states.iter().enumerate() {
+            if invalid_states[i] {
+                continue;
+            }
+            let Some(hmap) = visited[i].as_ref() else {
+                continue;
+            };
+            let mut ub: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut inferred_set: BTreeSet<String> = BTreeSet::new();
+            for (func, rmap) in hmap {
+                let held: BTreeSet<String> = rmap.keys().cloned().collect();
+                for r in &held {
+                    inferred_set.insert(r.clone());
+                }
+                if !held.is_empty() {
+                    ub.insert(func.clone(), held);
+                }
+            }
+            if let Some(global) = st.held_locks.as_ref() {
+                if canonical_lock_set(global, canon) != inferred_set {
                     continue;
                 }
             }
-            if !matches_completed_function(&func, &impl_net.completed_functions) {
-                violations.push(RefinementViolation {
-                    obligation: "O2_refinement".to_string(),
-                    kind: "missing_preserved_goal".to_string(),
-                    message: format!(
-                        "preserved function '{func}' did not complete in implementation net"
-                    ),
-                    hole_id: None,
-                    sid: None,
-                    req_clauses: Vec::new(),
-                    rust_span: None,
-                    witness_trace: Vec::new(),
-                    expected_spec_ops: Vec::new(),
+            inferred_upper[i] = Some(ub);
+        }
+    }
+
+    (0..n)
+        .map(|i| {
+            let st = &impl_net.states[i];
+            if let Some(explicit) = st.lock_holders.as_ref() {
+                if let Some(global) = st.held_locks.as_ref() {
+                    let mut exp_set = BTreeSet::new();
+                    for h in explicit {
+                        exp_set.extend(canonical_lock_set(&h.held_locks, canon));
+                    }
+                    if exp_set != canonical_lock_set(global, canon) {
+                        return StateLockAttribution::none();
+                    }
+                }
+                let valid_ids = explicit.iter().all(|h| {
+                    h.instance_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|id| !id.is_empty())
+                        || is_certified_single(&h.function)
                 });
+                let mut ub: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                for h in explicit {
+                    ub.entry(h.function.clone())
+                        .or_default()
+                        .extend(canonical_lock_set(&h.held_locks, canon));
+                }
+                StateLockAttribution {
+                    instance_holders: valid_ids.then(|| explicit.clone()),
+                    fn_upper_bounds: Some(ub),
+                }
+            } else if st.held_locks.is_some() {
+                let Some(ub) = inferred_upper[i].clone() else {
+                    return StateLockAttribution::none();
+                };
+                // Never synthesize instance IDs from function names unless every lock-holding
+                // function in this state is explicitly certified single-instance.
+                let can_certify = ub.is_empty() || ub.keys().all(|f| is_certified_single(f));
+                let holders = if can_certify {
+                    Some(
+                        ub.iter()
+                            .map(|(func, locks)| ImplLockHolder {
+                                instance_id: Some(format!("single:{func}")),
+                                function: func.clone(),
+                                held_locks: locks.iter().cloned().collect(),
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                StateLockAttribution {
+                    instance_holders: holders,
+                    fn_upper_bounds: Some(ub),
+                }
+            } else {
+                StateLockAttribution::none()
             }
+        })
+        .collect()
+}
+
+fn state_global_held_locks(
+    st: &ImplState,
+    holders: Option<&[ImplLockHolder]>,
+) -> Option<Vec<String>> {
+    if let Some(hl) = st.held_locks.as_ref() {
+        return Some(hl.clone());
+    }
+    holders.map(|hs| {
+        hs.iter()
+            .flat_map(|h| h.held_locks.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    })
+}
+
+fn eval_preserved_predicate_on_state(
+    pred: &PredicateSpec,
+    completed: &[String],
+    completed_counts: &BTreeMap<String, usize>,
+    held_locks: Option<&[String]>,
+    lock_holders: Option<&[ImplLockHolder]>,
+    fn_upper_bounds: Option<&BTreeMap<String, BTreeSet<String>>>,
+    crate_name: &str,
+    canon: &ResourceCanonicalizer,
+    module_scope: Option<&ModuleScope>,
+    warnings: &mut Vec<String>,
+) -> Option<bool> {
+    match pred {
+        PredicateSpec::True => Some(true),
+        PredicateSpec::False => Some(false),
+        PredicateSpec::FunctionCompleted { function } => {
+            if let Some(scope) = module_scope
+                && !scope.fn_in_scope(function)
+            {
+                return Some(true);
+            }
+            let in_vec = completed
+                .iter()
+                .any(|c| completed_entry_matches_ext(function, c, crate_name));
+            let in_counts = completed_counts
+                .iter()
+                .any(|(c, &cnt)| cnt > 0 && completed_entry_matches_ext(function, c, crate_name));
+            Some(in_vec || in_counts)
+        }
+        PredicateSpec::FunctionCompletedAtLeast { function, n } => {
+            if *n == 0 {
+                return Some(true);
+            }
+            if let Some(scope) = module_scope
+                && !scope.fn_in_scope(function)
+            {
+                return Some(true);
+            }
+            if !completed_counts.is_empty() {
+                let total: usize = completed_counts
+                    .iter()
+                    .filter(|(c, _)| completed_entry_matches_ext(function, c, crate_name))
+                    .map(|(_, &cnt)| cnt)
+                    .sum();
+                return Some(total >= *n);
+            }
+            let total_entries = completed
+                .iter()
+                .filter(|c| completed_entry_matches_ext(function, c, crate_name))
+                .count();
+            if total_entries >= *n {
+                Some(true)
+            } else if total_entries == 0 {
+                Some(false)
+            } else {
+                push_unique_warning(
+                    warnings,
+                    format!(
+                        "FunctionCompletedAtLeast(n={n}) for '{function}' cannot be verified from deduplicated completed_functions without completed_function_counts"
+                    ),
+                );
+                None
+            }
+        }
+        PredicateSpec::MutexHeld { resource } => {
+            let Some(held) = held_locks else {
+                push_unique_warning(
+                    warnings,
+                    format!(
+                        "state omitted held_locks/lock_holders evidence; cannot check mutex_held('{resource}')"
+                    ),
+                );
+                return None;
+            };
+            let target = canon.canonicalize(resource);
+            Some(held.iter().any(|h| canon.canonicalize(h) == target))
+        }
+        PredicateSpec::MutexFree { resource } => {
+            let Some(held) = held_locks else {
+                push_unique_warning(
+                    warnings,
+                    format!(
+                        "state omitted held_locks/lock_holders evidence; cannot check mutex_free('{resource}')"
+                    ),
+                );
+                return None;
+            };
+            let target = canon.canonicalize(resource);
+            Some(!held.iter().any(|h| canon.canonicalize(h) == target))
+        }
+        PredicateSpec::HoldsAll { function, resources } => {
+            if let Some(scope) = module_scope
+                && !scope.fn_in_scope(function)
+            {
+                return Some(true);
+            }
+            let Some(held) = held_locks else {
+                push_unique_warning(
+                    warnings,
+                    format!(
+                        "state omitted held_locks/lock_holders evidence; cannot check holds_all('{function}')"
+                    ),
+                );
+                return None;
+            };
+            let global_canon: BTreeSet<String> = canonical_lock_set(held, canon);
+            let req_canon: Vec<String> = resources.iter().map(|r| canon.canonicalize(r)).collect();
+            if !req_canon.iter().all(|req| global_canon.contains(req)) {
+                return Some(false);
+            }
+            if let Some(holders) = lock_holders {
+                let matched = holders.iter().any(|holder| {
+                    completed_entry_matches_ext(function, &holder.function, crate_name)
+                        && {
+                            let inst_canon = canonical_lock_set(&holder.held_locks, canon);
+                            req_canon.iter().all(|req| inst_canon.contains(req))
+                        }
+                });
+                return Some(matched);
+            }
+            // Sound upper-bound refutation when function union across all instances misses at least one lock.
+            if let Some(ub) = fn_upper_bounds {
+                let mut agg = BTreeSet::new();
+                for (fn_path, locks) in ub {
+                    if completed_entry_matches_ext(function, fn_path, crate_name) {
+                        agg.extend(locks.iter().cloned());
+                    }
+                }
+                if !req_canon.iter().all(|req| agg.contains(req)) {
+                    return Some(false);
+                }
+            }
+            push_unique_warning(
+                warnings,
+                format!(
+                    "cannot attribute global held_locks to single instance of '{function}' without per-instance lock_holders or single-instance proof"
+                ),
+            );
+            None
+        }
+        PredicateSpec::NeverHoldsAll { function, resources } => {
+            if let Some(scope) = module_scope
+                && !scope.fn_in_scope(function)
+            {
+                return Some(true);
+            }
+            let Some(held) = held_locks else {
+                push_unique_warning(
+                    warnings,
+                    format!(
+                        "state omitted held_locks/lock_holders evidence; cannot check never_holds_all('{function}')"
+                    ),
+                );
+                return None;
+            };
+            let global_canon: BTreeSet<String> = canonical_lock_set(held, canon);
+            let req_canon: Vec<String> = resources.iter().map(|r| canon.canonicalize(r)).collect();
+            if !req_canon.iter().all(|req| global_canon.contains(req)) {
+                return Some(true);
+            }
+            if let Some(holders) = lock_holders {
+                let any_inst_holds_all = holders.iter().any(|holder| {
+                    completed_entry_matches_ext(function, &holder.function, crate_name)
+                        && {
+                            let inst_canon = canonical_lock_set(&holder.held_locks, canon);
+                            req_canon.iter().all(|req| inst_canon.contains(req))
+                        }
+                });
+                return Some(!any_inst_holds_all);
+            }
+            // Sound upper-bound proof when aggregate function locks miss at least one required lock.
+            if let Some(ub) = fn_upper_bounds {
+                let mut agg = BTreeSet::new();
+                for (fn_path, locks) in ub {
+                    if completed_entry_matches_ext(function, fn_path, crate_name) {
+                        agg.extend(locks.iter().cloned());
+                    }
+                }
+                if !req_canon.iter().all(|req| agg.contains(req)) {
+                    return Some(true);
+                }
+            }
+            push_unique_warning(
+                warnings,
+                format!(
+                    "cannot rule out single-instance holds_all for '{function}' without per-instance lock_holders or single-instance proof"
+                ),
+            );
+            None
+        }
+        PredicateSpec::And { predicates } => {
+            let mut saw_unknown = false;
+            for p in predicates {
+                match eval_preserved_predicate_on_state(
+                    p,
+                    completed,
+                    completed_counts,
+                    held_locks,
+                    lock_holders,
+                    fn_upper_bounds,
+                    crate_name,
+                    canon,
+                    module_scope,
+                    warnings,
+                ) {
+                    Some(false) => return Some(false),
+                    None => saw_unknown = true,
+                    Some(true) => {}
+                }
+            }
+            if saw_unknown {
+                None
+            } else {
+                Some(true)
+            }
+        }
+        PredicateSpec::Or { predicates } => {
+            let mut saw_unknown = false;
+            for p in predicates {
+                match eval_preserved_predicate_on_state(
+                    p,
+                    completed,
+                    completed_counts,
+                    held_locks,
+                    lock_holders,
+                    fn_upper_bounds,
+                    crate_name,
+                    canon,
+                    module_scope,
+                    warnings,
+                ) {
+                    Some(true) => return Some(true),
+                    None => saw_unknown = true,
+                    Some(false) => {}
+                }
+            }
+            if saw_unknown {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        PredicateSpec::Not { predicate } => eval_preserved_predicate_on_state(
+            predicate,
+            completed,
+            completed_counts,
+            held_locks,
+            lock_holders,
+            fn_upper_bounds,
+            crate_name,
+            canon,
+            module_scope,
+            warnings,
+        )
+        .map(|b| !b),
+        other => {
+            push_unique_warning(
+                warnings,
+                format!("preserved predicate kind '{other:?}' cannot be evaluated on sync-only ImplNet"),
+            );
+            None
+        }
+    }
+}
+
+fn predicate_supported_on_impl(pred: &PredicateSpec) -> bool {
+    match pred {
+        PredicateSpec::True
+        | PredicateSpec::False
+        | PredicateSpec::FunctionCompleted { .. }
+        | PredicateSpec::FunctionCompletedAtLeast { .. }
+        | PredicateSpec::MutexFree { .. }
+        | PredicateSpec::MutexHeld { .. }
+        | PredicateSpec::HoldsAll { .. }
+        | PredicateSpec::NeverHoldsAll { .. } => true,
+        PredicateSpec::Not { predicate } => predicate_supported_on_impl(predicate),
+        PredicateSpec::And { predicates } | PredicateSpec::Or { predicates } => {
+            predicates.iter().all(predicate_supported_on_impl)
+        }
+        _ => false,
+    }
+}
+
+fn norm_impl_op(op: &str) -> &str {
+    match op {
+        "rwlock_read_lock" => "rwlock_read",
+        "rwlock_write_lock" => "rwlock_write",
+        "rwlock_read_unlock" | "rwlock_write_unlock" => "rwlock_unlock",
+        other => other,
+    }
+}
+
+fn action_step_supported_on_impl(step: &ActionStepSpec) -> bool {
+    matches!(
+        step.op.trim().to_ascii_lowercase().as_str(),
+        "mutex_lock"
+            | "mutex_unlock"
+            | "rwlock_read"
+            | "rwlock_write"
+            | "rwlock_unlock"
+            | "channel_send"
+            | "channel_recv"
+            | "condvar_wait"
+            | "condvar_notify"
+            | "condvar_notify_all"
+            | "function_completed"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Seen3 {
+    No = 0,
+    Maybe = 1,
+    Yes = 2,
+}
+
+impl Seen3 {
+    fn from_opt(v: Option<bool>) -> Self {
+        match v {
+            Some(true) => Seen3::Yes,
+            None => Seen3::Maybe,
+            Some(false) => Seen3::No,
+        }
+    }
+
+    fn join(self, other: Self) -> Self {
+        if (other as u8) > (self as u8) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+fn collect_completion_caps_from_pred(pred: &PredicateSpec, out: &mut BTreeMap<String, usize>) {
+    match pred {
+        PredicateSpec::FunctionCompleted { function } => {
+            let e = out.entry(function.clone()).or_insert(0);
+            *e = (*e).max(1);
+        }
+        PredicateSpec::FunctionCompletedAtLeast { function, n } => {
+            let e = out.entry(function.clone()).or_insert(0);
+            *e = (*e).max(*n);
+        }
+        PredicateSpec::And { predicates } | PredicateSpec::Or { predicates } => {
+            for p in predicates {
+                collect_completion_caps_from_pred(p, out);
+            }
+        }
+        PredicateSpec::Not { predicate } => collect_completion_caps_from_pred(predicate, out),
+        _ => {}
+    }
+}
+
+fn collect_contract_completion_caps(contract: &ContractSpec) -> Vec<(String, usize)> {
+    let mut map = BTreeMap::new();
+    for p in &contract.preserved {
+        match p {
+            PreservedSpec::Reachable { goal, .. } => collect_completion_caps_from_pred(goal, &mut map),
+            PreservedSpec::Always { invariant, .. } => collect_completion_caps_from_pred(invariant, &mut map),
+        }
+    }
+    for prop in &contract.properties {
+        match prop {
+            PropertySpec::Safety { invariant, .. } => collect_completion_caps_from_pred(invariant, &mut map),
+            PropertySpec::Unreachable { bad, .. } => collect_completion_caps_from_pred(bad, &mut map),
+            PropertySpec::Reachability { goal, .. }
+            | PropertySpec::AlwaysReachable { goal, .. } => collect_completion_caps_from_pred(goal, &mut map),
+            PropertySpec::BeforeCompletion { witness, completion, function, .. } => {
+                collect_completion_caps_from_pred(witness, &mut map);
+                if let Some(c) = completion {
+                    collect_completion_caps_from_pred(c, &mut map);
+                } else if let Some(f) = function.as_ref().filter(|s| !s.trim().is_empty()) {
+                    let e = map.entry(f.clone()).or_insert(0);
+                    *e = (*e).max(1);
+                }
+            }
+            PropertySpec::ActionSequence { completion, .. } => {
+                if let Some(c) = completion {
+                    collect_completion_caps_from_pred(c, &mut map);
+                }
+            }
+            _ => {}
+        }
+    }
+    map.into_iter().filter(|(_, cap)| *cap > 0).collect()
+}
+
+fn state_has_end_marker(st: &ImplState, target_fn: &str, crate_name: &str) -> bool {
+    st.at_end_functions
+        .iter()
+        .chain(st.completed_functions.iter())
+        .any(|c| completed_entry_matches_ext(target_fn, c, crate_name))
+        || st
+            .completed_function_counts
+            .iter()
+            .any(|(c, &cnt)| cnt > 0 && completed_entry_matches_ext(target_fn, c, crate_name))
+}
+
+fn format_path_ids(ids: &[usize], limit: usize) -> String {
+    if ids.len() <= limit {
+        format!("{ids:?}")
+    } else {
+        let head: Vec<String> = ids.iter().take(limit - 2).map(|x| x.to_string()).collect();
+        let last = ids.last().copied().unwrap_or(0);
+        format!("[{}, ..., {last}] (len={})", head.join(", "), ids.len())
+    }
+}
+
+fn reconstruct_raw_path(parent: &[Option<usize>], target: usize, raw_of: impl Fn(usize) -> usize) -> Vec<usize> {
+    let mut rev = Vec::new();
+    let mut cur = target;
+    let mut guard = 0usize;
+    loop {
+        rev.push(raw_of(cur));
+        match parent.get(cur).copied().flatten() {
+            Some(p) if guard <= parent.len() => {
+                cur = p;
+                guard += 1;
+            }
+            _ => break,
+        }
+    }
+    rev.reverse();
+    rev
+}
+
+struct ImplCompletionProduct {
+    nodes: Vec<(usize, Vec<usize>)>,
+    adj: Vec<Vec<(usize, Option<usize>)>>, // (next_prod_idx, raw_transition_id)
+    parent: Vec<Option<usize>>,
+    tracked: Vec<(String, usize)>,
+    use_transition_returns: bool,
+    accumulate_history: bool,
+    has_completion_observability: bool,
+}
+
+impl ImplCompletionProduct {
+    fn build(
+        impl_net: &ImplNet,
+        impl_adj: &[Vec<(usize, Option<&ImplTransition>)>],
+        init_state_idx: Option<usize>,
+        tracked: Vec<(String, usize)>,
+    ) -> Self {
+        let has_ret_transitions = impl_net.completion_semantics.is_some()
+            || impl_net.transitions.iter().any(|t| {
+                !t.completes_functions.is_empty()
+                    || matches!(t.op.as_str(), "function_return" | "return")
+            });
+        let has_at_end_markers = impl_net.states.iter().any(|s| !s.at_end_functions.is_empty());
+        // Legacy ImplNet snapshots that provide only per-state `completed_functions` (with no
+        // `completion_semantics`, no return transitions, and no `at_end_functions`) represent
+        // explicit per-state completion sets; do NOT union across states in that legacy mode.
+        let accumulate_history = has_ret_transitions || has_at_end_markers;
+        let has_state_obs = impl_net.states.iter().any(|s| {
+            !s.at_end_functions.is_empty()
+                || !s.completed_functions.is_empty()
+                || !s.completed_function_counts.is_empty()
+        });
+        let has_completion_observability = impl_net.completion_observable != Some(false)
+            && (impl_net.completion_semantics.is_some()
+                || !impl_net.tracked_functions.is_empty()
+                || has_ret_transitions
+                || has_state_obs
+                || !impl_net.completed_functions.is_empty());
+
+        let Some(init_i) = init_state_idx else {
+            return Self {
+                nodes: Vec::new(),
+                adj: Vec::new(),
+                parent: Vec::new(),
+                tracked,
+                use_transition_returns: has_ret_transitions,
+                accumulate_history,
+                has_completion_observability,
+            };
+        };
+
+        let k = tracked.len();
+        let init_st = &impl_net.states[init_i];
+        let mut init_counts = vec![0usize; k];
+        if accumulate_history {
+            for (idx, (fn_name, cap)) in tracked.iter().enumerate() {
+                let sum_cnt: usize = init_st
+                    .completed_function_counts
+                    .iter()
+                    .filter(|(c, _)| completed_entry_matches_ext(fn_name, c, &impl_net.crate_name))
+                    .map(|(_, &v)| v)
+                    .sum();
+                if sum_cnt > 0 {
+                    init_counts[idx] = sum_cnt.min(*cap);
+                } else if state_has_end_marker(init_st, fn_name, &impl_net.crate_name) {
+                    init_counts[idx] = 1usize.min(*cap);
+                }
+            }
+        }
+
+        let mut id_of: HashMap<(usize, Vec<usize>), usize> = HashMap::new();
+        let mut nodes: Vec<(usize, Vec<usize>)> = vec![(init_i, init_counts.clone())];
+        let mut adj: Vec<Vec<(usize, Option<usize>)>> = vec![Vec::new()];
+        let mut parent: Vec<Option<usize>> = vec![None];
+        id_of.insert((init_i, init_counts), 0);
+        let mut queue = VecDeque::new();
+        queue.push_back(0usize);
+
+        while let Some(pid) = queue.pop_front() {
+            let (u, cur_counts) = nodes[pid].clone();
+            let u_st = &impl_net.states[u];
+            for &(v, opt_tr) in &impl_adj[u] {
+                let v_st = &impl_net.states[v];
+                let mut next_counts = if accumulate_history { cur_counts.clone() } else { vec![0usize; k] };
+                if accumulate_history {
+                    for (idx, (fn_name, cap)) in tracked.iter().enumerate() {
+                        if has_ret_transitions {
+                            let mut delta = 0usize;
+                            if let Some(tr) = opt_tr {
+                                if !tr.completes_functions.is_empty() {
+                                    delta = tr
+                                        .completes_functions
+                                        .iter()
+                                        .filter(|cf| completed_entry_matches_ext(fn_name, cf, &impl_net.crate_name))
+                                        .count();
+                                } else if matches!(tr.op.as_str(), "function_return" | "return")
+                                    && tr.fn_def_path.as_deref().is_some_and(|fp| {
+                                        completed_entry_matches_ext(fn_name, fp, &impl_net.crate_name)
+                                    })
+                                {
+                                    delta = 1;
+                                }
+                            }
+                            if delta > 0 {
+                                next_counts[idx] = (next_counts[idx] + delta).min(*cap);
+                            }
+                        } else if !v_st.completed_function_counts.is_empty() {
+                            let v_cnt: usize = v_st
+                                .completed_function_counts
+                                .iter()
+                                .filter(|(c, _)| completed_entry_matches_ext(fn_name, c, &impl_net.crate_name))
+                                .map(|(_, &cnt)| cnt)
+                                .sum();
+                            next_counts[idx] = next_counts[idx].max(v_cnt).min(*cap);
+                        } else {
+                            let u_at = state_has_end_marker(u_st, fn_name, &impl_net.crate_name);
+                            let v_at = state_has_end_marker(v_st, fn_name, &impl_net.crate_name);
+                            if !u_at && v_at {
+                                next_counts[idx] = (next_counts[idx] + 1).min(*cap);
+                            }
+                        }
+                    }
+                }
+                let key = (v, next_counts.clone());
+                let next_pid = if let Some(&ex) = id_of.get(&key) {
+                    ex
+                } else {
+                    let nid = nodes.len();
+                    nodes.push((v, next_counts));
+                    adj.push(Vec::new());
+                    parent.push(Some(pid));
+                    id_of.insert(key, nid);
+                    queue.push_back(nid);
+                    nid
+                };
+                adj[pid].push((next_pid, opt_tr.map(|t| t.id)));
+            }
+        }
+
+        Self {
+            nodes,
+            adj,
+            parent,
+            tracked,
+            use_transition_returns: has_ret_transitions,
+            accumulate_history,
+            has_completion_observability,
+        }
+    }
+
+    fn synthesized_completion(&self, st: &ImplState, counts: &[usize]) -> (Vec<String>, BTreeMap<String, usize>) {
+        if !self.accumulate_history {
+            return (st.completed_functions.clone(), st.completed_function_counts.clone());
+        }
+        let mut comp_vec = Vec::new();
+        let mut comp_counts = BTreeMap::new();
+        for (idx, (fn_name, cap)) in self.tracked.iter().enumerate() {
+            let cnt = counts.get(idx).copied().unwrap_or(0);
+            if cnt > 0 {
+                comp_vec.push(fn_name.clone());
+            }
+            let exact_enough = self.use_transition_returns
+                || !st.completed_function_counts.is_empty()
+                || *cap <= 1
+                || cnt >= *cap;
+            if exact_enough {
+                comp_counts.insert(fn_name.clone(), cnt);
+            }
+        }
+        (comp_vec, comp_counts)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_preserved_goals_and_obligations(
+    impl_lts: &Lts,
+    spec_lts: &Lts,
+    impl_net: &ImplNet,
+    canon: &ResourceCanonicalizer,
+    contract: Option<&ContractSpec>,
+    module_scope: Option<&ModuleScope>,
+    deadlock_free: bool,
+    any_truncated: bool,
+    warnings: &mut Vec<String>,
+) -> (Vec<RefinementViolation>, bool, Vec<RefinementObligationResult>, bool) {
+    let mut violations = Vec::new();
+    let mut saw_unknown = false;
+    let mut obligations: Vec<RefinementObligationResult> = Vec::new();
+    let mut prop_unknown = false;
+
+    if let Some(c) = contract {
+        let impl_reach = reachable_states_with_trace(impl_lts);
+        let state_attrs = resolve_state_lock_holders(impl_net, canon);
+        let reachable_states: Vec<(usize, &ImplState)> = if impl_net.states.is_empty() {
+            Vec::new()
+        } else {
+            impl_net
+                .states
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| impl_reach.contains_key(idx))
+                .collect()
+        };
+
+        let state_idx_by_id: HashMap<usize, usize> = impl_net
+            .states
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id, i))
+            .collect();
+        let trans_by_id: HashMap<usize, &ImplTransition> =
+            impl_net.transitions.iter().map(|t| (t.id, t)).collect();
+        let mut impl_adj: Vec<Vec<(usize, Option<&ImplTransition>)>> = vec![Vec::new(); impl_net.states.len()];
+        for e in &impl_net.edges {
+            if let (Some(&u), Some(&v)) = (state_idx_by_id.get(&e.from), state_idx_by_id.get(&e.to)) {
+                impl_adj[u].push((v, trans_by_id.get(&e.transition).copied()));
+            }
+        }
+        let init_state_idx = impl_net.states.iter().position(|s| s.initial);
+
+        let tracked_caps = collect_contract_completion_caps(c);
+        let prod = ImplCompletionProduct::build(impl_net, &impl_adj, init_state_idx, tracked_caps);
+        let has_per_state_completed = prod.has_completion_observability
+            && (prod.use_transition_returns
+                || !impl_net.tracked_functions.is_empty()
+                || reachable_states.iter().any(|(_, s)| {
+                    !s.at_end_functions.is_empty()
+                        || !s.completed_functions.is_empty()
+                        || !s.completed_function_counts.is_empty()
+                }));
+        if !has_per_state_completed && !c.preserved.is_empty() {
+            push_unique_warning(
+                warnings,
+                "impl_net omitted per-state completed_functions or return transitions; global summary only valid for positive single/disjunctive function reachability",
+            );
+        }
+        if !prod.has_completion_observability {
+            push_unique_warning(
+                warnings,
+                "impl_net lacks function completion observability (no return transitions, tracked_functions, or end-place markers)",
+            );
+        }
+
+        let eval_at_prod = |pred: &PredicateSpec, pidx: usize, warns: &mut Vec<String>| -> Option<bool> {
+            let (st_idx, counts) = prod.nodes.get(pidx)?;
+            let st = &impl_net.states[*st_idx];
+            if predicate_uses_completed_functions(pred) && !prod.has_completion_observability {
+                return None;
+            }
+            let (synth_comp, synth_counts) = prod.synthesized_completion(st, counts);
+            let attr = state_attrs.get(*st_idx);
+            let st_holders = attr.and_then(|a| a.instance_holders.as_deref());
+            let st_ub = attr.and_then(|a| a.fn_upper_bounds.as_ref());
+            let st_held = state_global_held_locks(st, st_holders);
+            eval_preserved_predicate_on_state(
+                pred,
+                &synth_comp,
+                &synth_counts,
+                st_held.as_deref(),
+                st_holders,
+                st_ub,
+                &impl_net.crate_name,
+                canon,
+                module_scope,
+                warns,
+            )
+        };
+
+        let eval_at_state = |pred: &PredicateSpec, st_idx: usize, st: &ImplState, warns: &mut Vec<String>| -> Option<bool> {
+            let attr = state_attrs.get(st_idx);
+            let st_holders = attr.and_then(|a| a.instance_holders.as_deref());
+            let st_ub = attr.and_then(|a| a.fn_upper_bounds.as_ref());
+            let st_held = state_global_held_locks(st, st_holders);
+            eval_preserved_predicate_on_state(
+                pred,
+                &st.completed_functions,
+                &st.completed_function_counts,
+                st_held.as_deref(),
+                st_holders,
+                st_ub,
+                &impl_net.crate_name,
+                canon,
+                module_scope,
+                warns,
+            )
+        };
+
+        let raw_id_of_prod = |pidx: usize| -> usize {
+            prod.nodes
+                .get(pidx)
+                .map(|(si, _)| impl_net.states[*si].id)
+                .unwrap_or(0)
+        };
+
+        let is_certified_single_fn = |fn_name: &str| -> bool {
+            impl_net
+                .single_instance_functions
+                .iter()
+                .any(|sf| completed_entry_matches_ext(fn_name, sf, &impl_net.crate_name))
+        };
+
+        for p in &c.preserved {
+            match p {
+                PreservedSpec::Reachable { id, description, goal, req } => {
+                    let ob_id = id.clone().unwrap_or_else(|| description.clone());
+                    let mut referenced = BTreeSet::new();
+                    collect_preserved_functions(goal, &mut referenced);
+                    if let Some(scope) = module_scope
+                        && !referenced.is_empty()
+                        && referenced.iter().all(|f| !scope.fn_in_scope(f))
+                    {
+                        obligations.push(RefinementObligationResult::simple(
+                            ob_id,
+                            "preserved_reachable",
+                            "pass",
+                            "impl",
+                            !any_truncated,
+                            req.clone(),
+                            Some("impl:out_of_module_scope".into()),
+                            "out of module filter scope",
+                        ));
+                        continue;
+                    }
+                    let supported = predicate_supported_on_impl(goal);
+                    let needs_fn_state = predicate_uses_completed_functions(goal);
+                    let mut witness_path: Vec<usize> = Vec::new();
+                    let eval_res = if !supported {
+                        None
+                    } else if !prod.nodes.is_empty() && (!needs_fn_state || has_per_state_completed) {
+                        let mut any_unknown = false;
+                        let mut found_pidx = None;
+                        for pidx in 0..prod.nodes.len() {
+                            match eval_at_prod(goal, pidx, warnings) {
+                                Some(true) => {
+                                    found_pidx = Some(pidx);
+                                    break;
+                                }
+                                None => any_unknown = true,
+                                Some(false) => {}
+                            }
+                        }
+                        if let Some(wp) = found_pidx {
+                            witness_path = reconstruct_raw_path(&prod.parent, wp, raw_id_of_prod);
+                            Some(true)
+                        } else if any_unknown {
+                            None
+                        } else {
+                            Some(false)
+                        }
+                    } else if !needs_fn_state {
+                        let mut any_unknown = false;
+                        let mut found_si = None;
+                        for (st_idx, st) in &reachable_states {
+                            match eval_at_state(goal, *st_idx, st, warnings) {
+                                Some(true) => {
+                                    found_si = Some(st.id);
+                                    break;
+                                }
+                                None => any_unknown = true,
+                                Some(false) => {}
+                            }
+                        }
+                        if let Some(sid) = found_si {
+                            witness_path = vec![sid];
+                            Some(true)
+                        } else if reachable_states.is_empty() || any_unknown {
+                            None
+                        } else {
+                            Some(false)
+                        }
+                    } else if prod.has_completion_observability && is_positive_single_fn_or_disjunction(goal) {
+                        let empty_counts = BTreeMap::new();
+                        eval_preserved_predicate_on_state(
+                            goal,
+                            &impl_net.completed_functions,
+                            &empty_counts,
+                            None,
+                            None,
+                            None,
+                            &impl_net.crate_name,
+                            canon,
+                            module_scope,
+                            warnings,
+                        )
+                    } else {
+                        push_unique_warning(
+                            warnings,
+                            format!(
+                                "cannot verify compound/counted preserved goal '{description}' without completion observability"
+                            ),
+                        );
+                        None
+                    };
+                    let (ob_status, ob_detail, ev_ref) = match eval_res {
+                        Some(true) => {
+                            let r = if witness_path.is_empty() {
+                                "impl:global_completed_summary".to_string()
+                            } else {
+                                format!("impl:witness_path(states={})", format_path_ids(&witness_path, 12))
+                            };
+                            ("pass", format!("preserved reachable goal '{description}' witnessed in implementation net"), Some(r))
+                        }
+                        None if !supported => {
+                            saw_unknown = true;
+                            ("unsupported", format!("preserved goal '{description}' uses predicates not representable on sync ImplNet"), None)
+                        }
+                        None => {
+                            saw_unknown = true;
+                            ("unknown", format!("preserved reachable goal '{description}' inconclusive due to missing/ambiguous evidence"), Some("impl:inconclusive".into()))
+                        }
+                        Some(false) if any_truncated => {
+                            saw_unknown = true;
+                            push_unique_warning(
+                                warnings,
+                                format!(
+                                    "preserved reachable goal '{description}' had no witness before truncation (reported unknown)"
+                                ),
+                            );
+                            ("unknown", format!("preserved reachable goal '{description}' had no witness before truncation"), Some("impl:truncated".into()))
+                        }
+                        Some(false) => {
+                            violations.push(RefinementViolation {
+                                obligation: "O2_refinement".to_string(),
+                                kind: "missing_preserved_goal".to_string(),
+                                message: format!(
+                                    "preserved reachable goal '{description}' failed across reachable implementation states"
+                                ),
+                                hole_id: None,
+                                sid: None,
+                                req_clauses: req.clone(),
+                                rust_span: None,
+                                witness_trace: Vec::new(),
+                                expected_spec_ops: Vec::new(),
+                            });
+                            ("fail", format!("preserved reachable goal '{description}' failed across reachable implementation states"), Some(format!("impl:exhaustive_absence(product_states={})", prod.nodes.len())))
+                        }
+                    };
+                    let mut ob = RefinementObligationResult::simple(
+                        ob_id,
+                        "preserved_reachable",
+                        ob_status,
+                        if supported { "impl" } else { "model_only" },
+                        !any_truncated && ob_status != "unknown" && ob_status != "unsupported",
+                        req.clone(),
+                        ev_ref,
+                        ob_detail,
+                    );
+                    ob.witness_states = witness_path;
+                    ob.total_product_states = (!prod.nodes.is_empty()).then_some(prod.nodes.len());
+                    obligations.push(ob);
+                }
+                PreservedSpec::Always { id, description, invariant, req } => {
+                    let ob_id = id.clone().unwrap_or_else(|| description.clone());
+                    let supported = predicate_supported_on_impl(invariant);
+                    let needs_fn_state = predicate_uses_completed_functions(invariant);
+                    let mut ce_path: Vec<usize> = Vec::new();
+                    let eval_res = if !supported {
+                        None
+                    } else if !prod.nodes.is_empty() && (!needs_fn_state || has_per_state_completed) {
+                        let mut res = Some(true);
+                        for pidx in 0..prod.nodes.len() {
+                            match eval_at_prod(invariant, pidx, warnings) {
+                                Some(false) => {
+                                    ce_path = reconstruct_raw_path(&prod.parent, pidx, raw_id_of_prod);
+                                    res = Some(false);
+                                    break;
+                                }
+                                None => res = None,
+                                Some(true) => {}
+                            }
+                        }
+                        res
+                    } else if !needs_fn_state && !reachable_states.is_empty() {
+                        let mut res = Some(true);
+                        for (st_idx, st) in &reachable_states {
+                            match eval_at_state(invariant, *st_idx, st, warnings) {
+                                Some(false) => {
+                                    ce_path = vec![st.id];
+                                    res = Some(false);
+                                    break;
+                                }
+                                None => res = None,
+                                Some(true) => {}
+                            }
+                        }
+                        res
+                    } else {
+                        push_unique_warning(
+                            warnings,
+                            format!(
+                                "cannot verify preserved invariant '{description}' involving completion without completion observability"
+                            ),
+                        );
+                        None
+                    };
+                    let (ob_status, ob_detail, ev_ref) = match eval_res {
+                        Some(true) if !any_truncated => ("pass", format!("preserved invariant '{description}' held across all reachable states"), Some(format!("impl:invariant_all(product_states={})", prod.nodes.len()))),
+                        Some(true) => {
+                            saw_unknown = true;
+                            ("unknown", format!("preserved invariant '{description}' held on explored fragment before truncation"), Some("impl:truncated".into()))
+                        }
+                        None if !supported => {
+                            saw_unknown = true;
+                            ("unsupported", format!("preserved invariant '{description}' uses predicates not representable on sync ImplNet"), None)
+                        }
+                        None => {
+                            saw_unknown = true;
+                            ("unknown", format!("preserved invariant '{description}' inconclusive due to missing/ambiguous evidence"), Some("impl:inconclusive".into()))
+                        }
+                        Some(false) => {
+                            violations.push(RefinementViolation {
+                                obligation: "O2_refinement".to_string(),
+                                kind: "missing_preserved_goal".to_string(),
+                                message: format!(
+                                    "preserved invariant '{description}' failed in implementation net"
+                                ),
+                                hole_id: None,
+                                sid: None,
+                                req_clauses: req.clone(),
+                                rust_span: None,
+                                witness_trace: Vec::new(),
+                                expected_spec_ops: Vec::new(),
+                            });
+                            ("fail", format!("preserved invariant '{description}' failed in implementation net"), Some(format!("impl:counterexample_path(states={})", format_path_ids(&ce_path, 12))))
+                        }
+                    };
+                    let mut ob = RefinementObligationResult::simple(
+                        ob_id,
+                        "preserved_always",
+                        ob_status,
+                        if supported { "impl" } else { "model_only" },
+                        !any_truncated && ob_status != "unknown" && ob_status != "unsupported",
+                        req.clone(),
+                        ev_ref,
+                        ob_detail,
+                    );
+                    ob.counterexample_states = ce_path;
+                    ob.total_product_states = (!prod.nodes.is_empty()).then_some(prod.nodes.len());
+                    obligations.push(ob);
+                }
+            }
+        }
+
+        // Evaluate contract.properties directly on ImplNet / ImplCompletionProduct when supported.
+        for prop in &c.properties {
+            let ob = match prop {
+                PropertySpec::DeadlockFree { id, req } => {
+                    let st = if !deadlock_free {
+                        "fail"
+                    } else if any_truncated {
+                        prop_unknown = true;
+                        "unknown"
+                    } else {
+                        "pass"
+                    };
+                    let dl_states: Vec<usize> = impl_net
+                        .states
+                        .iter()
+                        .filter(|s| s.deadlock)
+                        .map(|s| s.id)
+                        .collect();
+                    let mut o = RefinementObligationResult::simple(
+                        id.clone(),
+                        "deadlock_free",
+                        st,
+                        "impl",
+                        !any_truncated && st != "unknown",
+                        req.clone(),
+                        Some(if dl_states.is_empty() {
+                            format!("impl:check_deadlock_free(states={})", reachable_states.len())
+                        } else {
+                            format!("impl:deadlock_states(states={})", format_path_ids(&dl_states, 10))
+                        }),
+                        match st {
+                            "pass" => "no reachable deadlock state in implementation net",
+                            "fail" => "implementation net contains reachable deadlock",
+                            _ => "implementation net exploration truncated",
+                        },
+                    );
+                    o.counterexample_states = dl_states;
+                    o
+                }
+                PropertySpec::Safety { id, invariant, req } => {
+                    evaluate_impl_invariant_prop(
+                        id,
+                        "safety",
+                        invariant,
+                        req,
+                        &reachable_states,
+                        &eval_at_state,
+                        any_truncated,
+                        has_per_state_completed,
+                        &mut violations,
+                        &mut prop_unknown,
+                        warnings,
+                    )
+                }
+                PropertySpec::Unreachable { id, bad, req } => {
+                    let inv = PredicateSpec::Not {
+                        predicate: Box::new(bad.clone()),
+                    };
+                    evaluate_impl_invariant_prop(
+                        id,
+                        "unreachable",
+                        &inv,
+                        req,
+                        &reachable_states,
+                        &eval_at_state,
+                        any_truncated,
+                        has_per_state_completed,
+                        &mut violations,
+                        &mut prop_unknown,
+                        warnings,
+                    )
+                }
+                PropertySpec::Reachability { id, goal, req } => {
+                    if !predicate_supported_on_impl(goal) {
+                        RefinementObligationResult::simple(
+                            id.clone(),
+                            "reachability",
+                            "unsupported",
+                            "model_only",
+                            false,
+                            req.clone(),
+                            None,
+                            "predicate relies on data/channel state not modeled in sync ImplNet",
+                        )
+                    } else if predicate_uses_completed_functions(goal) && !has_per_state_completed {
+                        prop_unknown = true;
+                        RefinementObligationResult::simple(
+                            id.clone(),
+                            "reachability",
+                            "unknown",
+                            "impl",
+                            false,
+                            req.clone(),
+                            Some("impl:missing_completion_observability".into()),
+                            "impl_net lacks function completion observability",
+                        )
+                    } else if prod.nodes.is_empty() {
+                        prop_unknown = true;
+                        RefinementObligationResult::simple(
+                            id.clone(),
+                            "reachability",
+                            "unknown",
+                            "impl",
+                            false,
+                            req.clone(),
+                            Some("impl:no_initial_state".into()),
+                            "impl_net missing initial state",
+                        )
+                    } else {
+                        let mut found_pidx = None;
+                        let mut any_unk = false;
+                        for pidx in 0..prod.nodes.len() {
+                            match eval_at_prod(goal, pidx, warnings) {
+                                Some(true) => {
+                                    found_pidx = Some(pidx);
+                                    break;
+                                }
+                                None => any_unk = true,
+                                Some(false) => {}
+                            }
+                        }
+                        let (st, wpath, ev_ref) = if let Some(wp) = found_pidx {
+                            let path = reconstruct_raw_path(&prod.parent, wp, raw_id_of_prod);
+                            ("pass", path.clone(), format!("impl:witness_path(states={})", format_path_ids(&path, 12)))
+                        } else if any_truncated || any_unk {
+                            prop_unknown = true;
+                            ("unknown", Vec::new(), format!("impl:inconclusive(product_states={})", prod.nodes.len()))
+                        } else {
+                            violations.push(RefinementViolation {
+                                obligation: "O2_refinement".into(),
+                                kind: "contract_property_failed".into(),
+                                message: format!("contract property '{id}' (reachability) failed on implementation net"),
+                                hole_id: None,
+                                sid: None,
+                                req_clauses: req.clone(),
+                                rust_span: None,
+                                witness_trace: Vec::new(),
+                                expected_spec_ops: Vec::new(),
+                            });
+                            ("fail", Vec::new(), format!("impl:exhaustive_absence(product_states={})", prod.nodes.len()))
+                        };
+                        let mut o = RefinementObligationResult::simple(
+                            id.clone(),
+                            "reachability",
+                            st,
+                            "impl",
+                            !any_truncated && st != "unknown",
+                            req.clone(),
+                            Some(ev_ref),
+                            format!("impl reachability status={st}"),
+                        );
+                        o.witness_states = wpath;
+                        o.total_product_states = Some(prod.nodes.len());
+                        o
+                    }
+                }
+                PropertySpec::AlwaysReachable { id, goal, req } => {
+                    if !predicate_supported_on_impl(goal) {
+                        RefinementObligationResult::simple(
+                            id.clone(),
+                            "always_reachable",
+                            "unsupported",
+                            "model_only",
+                            false,
+                            req.clone(),
+                            None,
+                            "predicate relies on data/channel state not modeled in sync ImplNet",
+                        )
+                    } else if any_truncated || prod.nodes.is_empty() || (predicate_uses_completed_functions(goal) && !has_per_state_completed) {
+                        prop_unknown = true;
+                        RefinementObligationResult::simple(
+                            id.clone(),
+                            "always_reachable",
+                            "unknown",
+                            "impl",
+                            false,
+                            req.clone(),
+                            Some("impl:missing_completion_or_truncated".into()),
+                            "impl exploration truncated, empty, or lacks completion observability",
+                        )
+                    } else {
+                        let mut goal_nodes = Vec::new();
+                        let mut any_unk = false;
+                        for pidx in 0..prod.nodes.len() {
+                            match eval_at_prod(goal, pidx, warnings) {
+                                Some(true) => goal_nodes.push(pidx),
+                                None => any_unk = true,
+                                Some(false) => {}
+                            }
+                        }
+                        if any_unk {
+                            prop_unknown = true;
+                            RefinementObligationResult::simple(
+                                id.clone(),
+                                "always_reachable",
+                                "unknown",
+                                "impl",
+                                false,
+                                req.clone(),
+                                Some(format!("impl:inconclusive(product_states={})", prod.nodes.len())),
+                                "goal inconclusive at some reachable product state",
+                            )
+                        } else {
+                            let n_prod = prod.nodes.len();
+                            let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n_prod];
+                            for (u, edges) in prod.adj.iter().enumerate() {
+                                for &(v, _) in edges {
+                                    rev_adj[v].push(u);
+                                }
+                            }
+                            let mut can_reach: HashSet<usize> = goal_nodes.iter().copied().collect();
+                            let mut q: VecDeque<usize> = goal_nodes.iter().copied().collect();
+                            while let Some(cur) = q.pop_front() {
+                                for &prev in &rev_adj[cur] {
+                                    if can_reach.insert(prev) {
+                                        q.push_back(prev);
+                                    }
+                                }
+                            }
+                            let first_bad = (0..n_prod).find(|idx| !can_reach.contains(idx));
+                            let mut witness_raw_ids: Vec<usize> = goal_nodes
+                                .iter()
+                                .map(|&gi| raw_id_of_prod(gi))
+                                .collect::<BTreeSet<_>>()
+                                .into_iter()
+                                .take(8)
+                                .collect();
+                            let (st, ce_path, ev_ref) = if let Some(bad_p) = first_bad {
+                                let ce = reconstruct_raw_path(&prod.parent, bad_p, raw_id_of_prod);
+                                violations.push(RefinementViolation {
+                                    obligation: "O2_refinement".into(),
+                                    kind: "contract_property_failed".into(),
+                                    message: format!(
+                                        "contract property '{id}' (always_reachable) failed on implementation net at state {}",
+                                        raw_id_of_prod(bad_p)
+                                    ),
+                                    hole_id: None,
+                                    sid: None,
+                                    req_clauses: req.clone(),
+                                    rust_span: None,
+                                    witness_trace: Vec::new(),
+                                    expected_spec_ops: Vec::new(),
+                                });
+                                let r = format!(
+                                    "impl:counterexample_path(states={},covered={}/{})",
+                                    format_path_ids(&ce, 12),
+                                    can_reach.len(),
+                                    n_prod
+                                );
+                                ("fail", ce, r)
+                            } else {
+                                let r = format!(
+                                    "impl:backward_bfs(goal_states={},covered={}/{})",
+                                    format_path_ids(&witness_raw_ids, 8),
+                                    can_reach.len(),
+                                    n_prod
+                                );
+                                ("pass", Vec::new(), r)
+                            };
+                            if st == "fail" {
+                                witness_raw_ids.clear();
+                            }
+                            let mut o = RefinementObligationResult::simple(
+                                id.clone(),
+                                "always_reachable",
+                                st,
+                                "impl",
+                                true,
+                                req.clone(),
+                                Some(ev_ref),
+                                format!(
+                                    "impl always_reachable status={st} (covered {}/{n_prod} product states)",
+                                    can_reach.len()
+                                ),
+                            );
+                            o.witness_states = witness_raw_ids;
+                            o.counterexample_states = ce_path;
+                            o.backward_reachable_product_states = Some(can_reach.len());
+                            o.total_product_states = Some(n_prod);
+                            o
+                        }
+                    }
+                }
+                PropertySpec::BeforeCompletion {
+                    id,
+                    witness,
+                    completion,
+                    function,
+                    scope,
+                    req,
+                } => {
+                    let comp_pred = completion.clone().or_else(|| {
+                        function
+                            .as_ref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|f| PredicateSpec::FunctionCompleted { function: f.clone() })
+                    });
+                    let supported = comp_pred.as_ref().is_some_and(predicate_supported_on_impl)
+                        && predicate_supported_on_impl(witness);
+                    if !supported {
+                        RefinementObligationResult::simple(
+                            id.clone(),
+                            "before_completion",
+                            "unsupported",
+                            "model_only",
+                            false,
+                            req.clone(),
+                            None,
+                            "before_completion references predicates unsupported on sync ImplNet",
+                        )
+                    } else if prod.nodes.is_empty()
+                        || (predicate_uses_completed_functions(comp_pred.as_ref().unwrap()) && !has_per_state_completed)
+                    {
+                        prop_unknown = true;
+                        RefinementObligationResult::simple(
+                            id.clone(),
+                            "before_completion",
+                            "unknown",
+                            "impl",
+                            false,
+                            req.clone(),
+                            Some("impl:missing_initial_or_completion_observability".into()),
+                            "missing initial state or completion observability",
+                        )
+                    } else if *scope == BeforeCompletionScope::PerInvocation {
+                        let target_fn = function.as_deref().or_else(|| match comp_pred.as_ref() {
+                            Some(PredicateSpec::FunctionCompleted { function: f }) => Some(f.as_str()),
+                            _ => None,
+                        });
+                        let can_track_per_inv = target_fn.is_some_and(|tf| is_certified_single_fn(tf) && prod.use_transition_returns);
+                        if !can_track_per_inv {
+                            prop_unknown = true;
+                            push_unique_warning(
+                                warnings,
+                                format!("before_completion '{id}' with scope='per_invocation' requires certified single-instance function and return transitions on ImplNet"),
+                            );
+                            RefinementObligationResult::simple(
+                                id.clone(),
+                                "before_completion",
+                                "unknown",
+                                "impl",
+                                false,
+                                req.clone(),
+                                Some("impl:per_invocation_unobservable".into()),
+                                "per-invocation identity unobservable on ImplNet without single-instance proof and return transitions",
+                            )
+                        } else {
+                            let tf = target_fn.unwrap();
+                            // Track tri-valued Seen3 reset on every return transition of `tf`.
+                            let n_prod = prod.nodes.len();
+                            let mut vis = vec![false; n_prod * 3];
+                            let mut parent_p: Vec<Option<usize>> = vec![None; n_prod * 3];
+                            let init_s = Seen3::from_opt(eval_at_prod(witness, 0, warnings));
+                            let mut q = VecDeque::new();
+                            let init_k = init_s as usize;
+                            vis[init_k] = true;
+                            q.push_back((0usize, init_s));
+                            let mut def_viol_key: Option<usize> = None;
+                            let mut saw_maybe_viol = false;
+                            let mut pass_comp_key: Option<usize> = None;
+                            while let Some((p_i, seen)) = q.pop_front() {
+                                for &(nxt, tr_id_opt) in &prod.adj[p_i] {
+                                    let is_ret = tr_id_opt
+                                        .and_then(|tid| trans_by_id.get(&tid))
+                                        .is_some_and(|tr| {
+                                            tr.completes_functions.iter().any(|cf| completed_entry_matches_ext(tf, cf, &impl_net.crate_name))
+                                                || (matches!(tr.op.as_str(), "function_return" | "return")
+                                                    && tr.fn_def_path.as_deref().is_some_and(|fp| completed_entry_matches_ext(tf, fp, &impl_net.crate_name)))
+                                        });
+                                    let key_src = p_i * 3 + (seen as usize);
+                                    if is_ret {
+                                        match seen {
+                                            Seen3::No => {
+                                                let nxt_k = nxt * 3;
+                                                if parent_p[nxt_k].is_none() && nxt_k != init_k {
+                                                    parent_p[nxt_k] = Some(key_src);
+                                                }
+                                                def_viol_key = Some(nxt_k);
+                                                break;
+                                            }
+                                            Seen3::Maybe => saw_maybe_viol = true,
+                                            Seen3::Yes => {
+                                                if pass_comp_key.is_none() {
+                                                    pass_comp_key = Some(key_src);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let w_nxt = Seen3::from_opt(eval_at_prod(witness, nxt, warnings));
+                                    let nxt_seen = if is_ret { w_nxt } else { seen.join(w_nxt) };
+                                    let nxt_k = nxt * 3 + (nxt_seen as usize);
+                                    if !vis[nxt_k] {
+                                        vis[nxt_k] = true;
+                                        parent_p[nxt_k] = Some(key_src);
+                                        q.push_back((nxt, nxt_seen));
+                                    }
+                                }
+                                if def_viol_key.is_some() {
+                                    break;
+                                }
+                            }
+                            let (st, wpath, ce_path, ev_ref) = if let Some(vk) = def_viol_key {
+                                let ce = reconstruct_raw_path(&parent_p, vk, |k| raw_id_of_prod(k / 3));
+                                violations.push(RefinementViolation {
+                                    obligation: "O2_refinement".into(),
+                                    kind: "contract_property_failed".into(),
+                                    message: format!("contract property '{id}' (before_completion per_invocation) violated on implementation net"),
+                                    hole_id: None,
+                                    sid: None,
+                                    req_clauses: req.clone(),
+                                    rust_span: None,
+                                    witness_trace: Vec::new(),
+                                    expected_spec_ops: Vec::new(),
+                                });
+                                ("fail", Vec::new(), ce.clone(), format!("impl:counterexample_path(states={})", format_path_ids(&ce, 12)))
+                            } else if any_truncated || saw_maybe_viol {
+                                prop_unknown = true;
+                                ("unknown", Vec::new(), Vec::new(), format!("impl:ambiguous_per_invocation(product_states={n_prod})"))
+                            } else if let Some(pk) = pass_comp_key {
+                                let wp = reconstruct_raw_path(&parent_p, pk, |k| raw_id_of_prod(k / 3));
+                                ("pass", wp.clone(), Vec::new(), format!("impl:witness_path(states={})", format_path_ids(&wp, 12)))
+                            } else {
+                                violations.push(RefinementViolation {
+                                    obligation: "O2_refinement".into(),
+                                    kind: "contract_property_failed".into(),
+                                    message: format!("contract property '{id}' (before_completion per_invocation) failed non-vacuity"),
+                                    hole_id: None,
+                                    sid: None,
+                                    req_clauses: req.clone(),
+                                    rust_span: None,
+                                    witness_trace: Vec::new(),
+                                    expected_spec_ops: Vec::new(),
+                                });
+                                ("fail", Vec::new(), Vec::new(), format!("impl:vacuous(product_states={n_prod})"))
+                            };
+                            let mut o = RefinementObligationResult::simple(
+                                id.clone(),
+                                "before_completion",
+                                st,
+                                "impl",
+                                !any_truncated && st != "unknown",
+                                req.clone(),
+                                Some(ev_ref),
+                                format!("impl before_completion(per_invocation) status={st}"),
+                            );
+                            o.witness_states = wpath;
+                            o.counterexample_states = ce_path;
+                            o.total_product_states = Some(n_prod);
+                            o
+                        }
+                    } else {
+                        // Tri-valued Seen3 (`No`, `Maybe`, `Yes`) product monitor over ImplCompletionProduct.
+                        let comp = comp_pred.as_ref().unwrap();
+                        let n_prod = prod.nodes.len();
+                        let mut vis = vec![false; n_prod * 3];
+                        let mut parent_p: Vec<Option<usize>> = vec![None; n_prod * 3];
+                        let mut q = VecDeque::new();
+                        let start_seen = Seen3::from_opt(eval_at_prod(witness, 0, warnings));
+                        let init_k = start_seen as usize;
+                        vis[init_k] = true;
+                        q.push_back((0usize, start_seen));
+                        let mut def_viol_key: Option<usize> = None;
+                        let mut saw_maybe_viol = false;
+                        let mut saw_maybe_comp = false;
+                        let mut pass_comp_key: Option<usize> = None;
+                        let mut maybe_path_key: Option<usize> = None;
+
+                        while let Some((p_i, seen)) = q.pop_front() {
+                            let cur_k = p_i * 3 + (seen as usize);
+                            match eval_at_prod(comp, p_i, warnings) {
+                                Some(true) => match seen {
+                                    Seen3::No => {
+                                        def_viol_key = Some(cur_k);
+                                        break;
+                                    }
+                                    Seen3::Maybe => {
+                                        saw_maybe_viol = true;
+                                        if maybe_path_key.is_none() {
+                                            maybe_path_key = Some(cur_k);
+                                        }
+                                    }
+                                    Seen3::Yes => {
+                                        if pass_comp_key.is_none() {
+                                            pass_comp_key = Some(cur_k);
+                                        }
+                                    }
+                                },
+                                None => {
+                                    saw_maybe_comp = true;
+                                    if seen != Seen3::Yes {
+                                        saw_maybe_viol = true;
+                                        if maybe_path_key.is_none() {
+                                            maybe_path_key = Some(cur_k);
+                                        }
+                                    }
+                                }
+                                Some(false) => {}
+                            }
+                            for &(nxt, _) in &prod.adj[p_i] {
+                                let w = Seen3::from_opt(eval_at_prod(witness, nxt, warnings));
+                                let n_seen = seen.join(w);
+                                let key = nxt * 3 + (n_seen as usize);
+                                if !vis[key] {
+                                    vis[key] = true;
+                                    parent_p[key] = Some(cur_k);
+                                    q.push_back((nxt, n_seen));
+                                }
+                            }
+                        }
+                        let (st, wpath, ce_path, ev_ref) = if let Some(vk) = def_viol_key {
+                            let ce = reconstruct_raw_path(&parent_p, vk, |k| raw_id_of_prod(k / 3));
+                            violations.push(RefinementViolation {
+                                obligation: "O2_refinement".into(),
+                                kind: "contract_property_failed".into(),
+                                message: format!("contract property '{id}' (before_completion) violated on implementation net"),
+                                hole_id: None,
+                                sid: None,
+                                req_clauses: req.clone(),
+                                rust_span: None,
+                                witness_trace: Vec::new(),
+                                expected_spec_ops: Vec::new(),
+                            });
+                            ("fail", Vec::new(), ce.clone(), format!("impl:counterexample_path(states={})", format_path_ids(&ce, 12)))
+                        } else if any_truncated || saw_maybe_viol {
+                            prop_unknown = true;
+                            let mp = maybe_path_key
+                                .map(|mk| reconstruct_raw_path(&parent_p, mk, |k| raw_id_of_prod(k / 3)))
+                                .unwrap_or_default();
+                            ("unknown", Vec::new(), mp.clone(), format!("impl:ambiguous_path(states={})", format_path_ids(&mp, 12)))
+                        } else if let Some(pk) = pass_comp_key {
+                            let wp = reconstruct_raw_path(&parent_p, pk, |k| raw_id_of_prod(k / 3));
+                            ("pass", wp.clone(), Vec::new(), format!("impl:witness_path(states={})", format_path_ids(&wp, 12)))
+                        } else if saw_maybe_comp {
+                            prop_unknown = true;
+                            ("unknown", Vec::new(), Vec::new(), format!("impl:ambiguous_completion(product_states={n_prod})"))
+                        } else {
+                            violations.push(RefinementViolation {
+                                obligation: "O2_refinement".into(),
+                                kind: "contract_property_failed".into(),
+                                message: format!("contract property '{id}' (before_completion) failed non-vacuity on implementation net"),
+                                hole_id: None,
+                                sid: None,
+                                req_clauses: req.clone(),
+                                rust_span: None,
+                                witness_trace: Vec::new(),
+                                expected_spec_ops: Vec::new(),
+                            });
+                            ("fail", Vec::new(), Vec::new(), format!("impl:vacuous(product_states={n_prod})"))
+                        };
+                        let mut o = RefinementObligationResult::simple(
+                            id.clone(),
+                            "before_completion",
+                            st,
+                            "impl",
+                            !any_truncated && st != "unknown",
+                            req.clone(),
+                            Some(ev_ref),
+                            format!("impl before_completion status={st}"),
+                        );
+                        o.witness_states = wpath;
+                        o.counterexample_states = ce_path;
+                        o.total_product_states = Some(n_prod);
+                        o
+                    }
+                }
+                PropertySpec::ActionSequence {
+                    id,
+                    steps,
+                    mode,
+                    completion,
+                    req,
+                } => {
+                    let supported = !steps.is_empty()
+                        && steps.iter().all(action_step_supported_on_impl)
+                        && completion.as_ref().is_none_or(predicate_supported_on_impl);
+                    if !supported {
+                        RefinementObligationResult::simple(
+                            id.clone(),
+                            "action_sequence",
+                            "unsupported",
+                            "model_only",
+                            false,
+                            req.clone(),
+                            None,
+                            "action_sequence uses operations unsupported on sync ImplNet",
+                        )
+                    } else if prod.nodes.is_empty() || (completion.as_ref().is_some_and(predicate_uses_completed_functions) && !has_per_state_completed) {
+                        prop_unknown = true;
+                        RefinementObligationResult::simple(
+                            id.clone(),
+                            "action_sequence",
+                            "unknown",
+                            "impl",
+                            false,
+                            req.clone(),
+                            Some("impl:missing_initial_or_completion_observability".into()),
+                            "missing initial state or completion observability",
+                        )
+                    } else {
+                        // Exact 3-valued powerset ActionSequence over (prod_idx, possible_ok_phases, can_strict_violate).
+                        let k = steps.len();
+                        let n_prod = prod.nodes.len();
+                        type SeqKey = (usize, BTreeSet<usize>, bool);
+                        let init_phases: BTreeSet<usize> = BTreeSet::from([0usize]);
+                        let init_key: SeqKey = (0, init_phases, false);
+                        let mut id_of: HashMap<SeqKey, usize> = HashMap::new();
+                        let mut nodes_s: Vec<SeqKey> = vec![init_key.clone()];
+                        let mut parent_p: Vec<Option<usize>> = vec![None];
+                        id_of.insert(init_key, 0);
+                        let mut q = VecDeque::new();
+                        q.push_back(0usize);
+
+                        let mut def_viol_key: Option<usize> = None;
+                        let mut saw_unc_incomplete = false;
+                        let mut maybe_path_key: Option<usize> = None;
+                        let mut saw_chk_unknown = false;
+                        let mut any_def_full_key: Option<usize> = None;
+
+                        let matches_fn_comp = |opt_tr: &ImplTransition, f: &str| -> bool {
+                            opt_tr.completes_functions.iter().any(|cf| completed_entry_matches_ext(f, cf, &impl_net.crate_name))
+                                || (matches!(opt_tr.op.as_str(), "function_return" | "return")
+                                    && opt_tr.fn_def_path.as_deref().is_some_and(|fp| completed_entry_matches_ext(f, fp, &impl_net.crate_name)))
+                        };
+
+                        while let Some(cur_nid) = q.pop_front() {
+                            let (p_i, cur_phases, cur_can_viol) = nodes_s[cur_nid].clone();
+                            let is_chk = match completion {
+                                Some(cp) => match eval_at_prod(cp, p_i, warnings) {
+                                    Some(b) => b,
+                                    None => {
+                                        saw_chk_unknown = true;
+                                        false
+                                    }
+                                },
+                                None => prod.adj[p_i].is_empty(),
+                            };
+                            if is_chk {
+                                if !cur_phases.contains(&k) {
+                                    def_viol_key = Some(cur_nid);
+                                    break;
+                                }
+                                if cur_can_viol || cur_phases.iter().any(|&ph| ph < k) {
+                                    saw_unc_incomplete = true;
+                                    if maybe_path_key.is_none() {
+                                        maybe_path_key = Some(cur_nid);
+                                    }
+                                } else if any_def_full_key.is_none() {
+                                    any_def_full_key = Some(cur_nid);
+                                }
+                            }
+                            for &(nxt, tr_id_opt) in &prod.adj[p_i] {
+                                let mut next_phases: BTreeSet<usize> = BTreeSet::new();
+                                let mut next_can_viol = cur_can_viol;
+                                if let Some(opt_tr) = tr_id_opt.and_then(|tid| trans_by_id.get(&tid).copied()) {
+                                    let op_n = norm_impl_op(opt_tr.op.as_str());
+                                    let op_in_steps = steps.iter().any(|s| s.op.eq_ignore_ascii_case(op_n));
+                                    for &ph in &cur_phases {
+                                        if ph < k {
+                                            let stp = &steps[ph];
+                                            if stp.op.eq_ignore_ascii_case("function_completed") {
+                                                let fired = stp
+                                                    .function
+                                                    .as_ref()
+                                                    .is_some_and(|f| matches_fn_comp(opt_tr, f));
+                                                if fired {
+                                                    next_phases.insert(ph + 1);
+                                                } else if *mode == ActionSequenceMode::Strict && op_in_steps {
+                                                    next_can_viol = true;
+                                                } else {
+                                                    next_phases.insert(ph);
+                                                }
+                                                continue;
+                                            }
+                                            let op_match = stp.op.eq_ignore_ascii_case(op_n);
+                                            let fn_m = match &stp.function {
+                                                None => Seen3::Yes,
+                                                Some(f) => match opt_tr.fn_def_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                                    Some(fp) => {
+                                                        if completed_entry_matches_ext(f, fp, &impl_net.crate_name) {
+                                                            Seen3::Yes
+                                                        } else {
+                                                            Seen3::No
+                                                        }
+                                                    }
+                                                    None => Seen3::Maybe,
+                                                },
+                                            };
+                                            let res_m = match &stp.resource {
+                                                None => Seen3::Yes,
+                                                Some(r) => match opt_tr.resource.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                                    Some(tr_r) => {
+                                                        if canon.canonicalize(tr_r) == canon.canonicalize(r) {
+                                                            Seen3::Yes
+                                                        } else {
+                                                            Seen3::No
+                                                        }
+                                                    }
+                                                    None => Seen3::Maybe,
+                                                },
+                                            };
+                                            if op_match {
+                                                if fn_m == Seen3::Yes && res_m == Seen3::Yes {
+                                                    let mut adv = ph + 1;
+                                                    if adv < k && steps[adv].op.eq_ignore_ascii_case("function_completed") {
+                                                        if steps[adv].function.as_ref().is_some_and(|f| matches_fn_comp(opt_tr, f)) {
+                                                            adv += 1;
+                                                        }
+                                                    }
+                                                    next_phases.insert(adv);
+                                                } else if fn_m == Seen3::No || res_m == Seen3::No {
+                                                    if *mode == ActionSequenceMode::Strict {
+                                                        next_can_viol = true;
+                                                    } else {
+                                                        next_phases.insert(ph);
+                                                    }
+                                                } else {
+                                                    // Missing subject or resource: keep BOTH advanced and non-advanced branches!
+                                                    let mut adv = ph + 1;
+                                                    if adv < k && steps[adv].op.eq_ignore_ascii_case("function_completed") {
+                                                        if steps[adv].function.as_ref().is_some_and(|f| matches_fn_comp(opt_tr, f)) {
+                                                            adv += 1;
+                                                        }
+                                                    }
+                                                    next_phases.insert(adv);
+                                                    if *mode == ActionSequenceMode::Strict {
+                                                        next_can_viol = true;
+                                                    } else {
+                                                        next_phases.insert(ph);
+                                                    }
+                                                }
+                                            } else if *mode == ActionSequenceMode::Strict && op_in_steps {
+                                                next_can_viol = true;
+                                            } else {
+                                                next_phases.insert(ph);
+                                            }
+                                        } else if *mode == ActionSequenceMode::Strict && op_in_steps {
+                                            next_can_viol = true;
+                                        } else {
+                                            next_phases.insert(ph);
+                                        }
+                                    }
+                                } else {
+                                    next_phases = cur_phases.clone();
+                                }
+
+                                let nk: SeqKey = (nxt, next_phases.clone(), next_can_viol);
+                                let nxt_nid = if let Some(&ex) = id_of.get(&nk) {
+                                    ex
+                                } else {
+                                    let nid = nodes_s.len();
+                                    nodes_s.push(nk.clone());
+                                    parent_p.push(Some(cur_nid));
+                                    id_of.insert(nk, nid);
+                                    q.push_back(nid);
+                                    nid
+                                };
+                                if *mode == ActionSequenceMode::Strict && next_phases.is_empty() {
+                                    if parent_p[nxt_nid].is_none() && nxt_nid != 0 {
+                                        parent_p[nxt_nid] = Some(cur_nid);
+                                    }
+                                    def_viol_key = Some(nxt_nid);
+                                    break;
+                                }
+                            }
+                            if def_viol_key.is_some() {
+                                break;
+                            }
+                        }
+                        let raw_of_seq = |nid: usize| raw_id_of_prod(nodes_s[nid].0);
+                        let (st, wpath, ce_path, ev_ref) = if let Some(vk) = def_viol_key {
+                            let ce = reconstruct_raw_path(&parent_p, vk, raw_of_seq);
+                            violations.push(RefinementViolation {
+                                obligation: "O2_refinement".into(),
+                                kind: "contract_property_failed".into(),
+                                message: format!("contract property '{id}' (action_sequence) violated on implementation net"),
+                                hole_id: None,
+                                sid: None,
+                                req_clauses: req.clone(),
+                                rust_span: None,
+                                witness_trace: Vec::new(),
+                                expected_spec_ops: Vec::new(),
+                            });
+                            ("fail", Vec::new(), ce.clone(), format!("impl:counterexample_path(states={})", format_path_ids(&ce, 12)))
+                        } else if any_truncated || saw_unc_incomplete || saw_chk_unknown {
+                            prop_unknown = true;
+                            let mp = maybe_path_key
+                                .map(|mk| reconstruct_raw_path(&parent_p, mk, raw_of_seq))
+                                .unwrap_or_default();
+                            ("unknown", Vec::new(), mp.clone(), format!("impl:ambiguous_action_sequence(states={},product_states={n_prod})", format_path_ids(&mp, 12)))
+                        } else if let Some(wk) = any_def_full_key {
+                            let wp = reconstruct_raw_path(&parent_p, wk, raw_of_seq);
+                            ("pass", wp.clone(), Vec::new(), format!("impl:witness_path(states={})", format_path_ids(&wp, 12)))
+                        } else {
+                            violations.push(RefinementViolation {
+                                obligation: "O2_refinement".into(),
+                                kind: "contract_property_failed".into(),
+                                message: format!("contract property '{id}' (action_sequence) never completed on implementation net"),
+                                hole_id: None,
+                                sid: None,
+                                req_clauses: req.clone(),
+                                rust_span: None,
+                                witness_trace: Vec::new(),
+                                expected_spec_ops: Vec::new(),
+                            });
+                            ("fail", Vec::new(), Vec::new(), format!("impl:vacuous(product_states={n_prod})"))
+                        };
+                        let mut o = RefinementObligationResult::simple(
+                            id.clone(),
+                            "action_sequence",
+                            st,
+                            "impl",
+                            !any_truncated && st != "unknown",
+                            req.clone(),
+                            Some(ev_ref),
+                            format!("impl action_sequence status={st}"),
+                        );
+                        o.witness_states = wpath;
+                        o.counterexample_states = ce_path;
+                        o.total_product_states = Some(n_prod);
+                        o
+                    }
+                }
+                PropertySpec::ChannelDelivery { id, req, .. } => RefinementObligationResult::simple(
+                    id.clone(),
+                    "channel_delivery",
+                    "unsupported",
+                    "model_only",
+                    false,
+                    req.clone(),
+                    None,
+                    "channel_delivery requires message identity/payload tracking not represented on sync ImplNet",
+                ),
+                PropertySpec::Ctl { id, req, .. }
+                | PropertySpec::Ltl { id, req, .. }
+                | PropertySpec::Pattern { id, req, .. }
+                | PropertySpec::Health { id, req, .. } => {
+                    let kind = match prop {
+                        PropertySpec::Ctl { .. } => "ctl",
+                        PropertySpec::Ltl { .. } => "ltl",
+                        PropertySpec::Pattern { .. } => "pattern",
+                        PropertySpec::Health { .. } => "health",
+                        _ => "temporal",
+                    };
+                    RefinementObligationResult::simple(
+                        id.clone(),
+                        kind,
+                        "unsupported",
+                        "model_only",
+                        false,
+                        req.clone(),
+                        None,
+                        format!("property kind '{kind}' is evaluated on the model net only"),
+                    )
+                }
+            };
+            obligations.push(ob);
         }
     }
 
@@ -2123,7 +4695,107 @@ fn check_preserved_goals(
         }
     }
 
-    violations
+    (violations, saw_unknown, obligations, prop_unknown)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_impl_invariant_prop<'a, F>(
+    id: &str,
+    kind: &str,
+    invariant: &PredicateSpec,
+    req: &[String],
+    reachable_states: &[(usize, &'a ImplState)],
+    eval_at_state: &F,
+    any_truncated: bool,
+    has_per_state_completed: bool,
+    violations: &mut Vec<RefinementViolation>,
+    prop_unknown: &mut bool,
+    warnings: &mut Vec<String>,
+) -> RefinementObligationResult
+where
+    F: Fn(&PredicateSpec, usize, &'a ImplState, &mut Vec<String>) -> Option<bool>,
+{
+    if !predicate_supported_on_impl(invariant) {
+        return RefinementObligationResult::simple(
+            id,
+            kind,
+            "unsupported",
+            "model_only",
+            false,
+            req.to_vec(),
+            None,
+            "predicate relies on data/channel state not modeled in sync ImplNet",
+        );
+    }
+    if predicate_uses_completed_functions(invariant) && !has_per_state_completed {
+        *prop_unknown = true;
+        return RefinementObligationResult::simple(
+            id,
+            kind,
+            "unknown",
+            "impl",
+            false,
+            req.to_vec(),
+            Some("impl:missing_completion_observability".into()),
+            "impl_net lacks function completion observability",
+        );
+    }
+    if reachable_states.is_empty() {
+        *prop_unknown = true;
+        return RefinementObligationResult::simple(
+            id,
+            kind,
+            "unknown",
+            "impl",
+            false,
+            req.to_vec(),
+            Some("impl:empty_reachable_set".into()),
+            "no reachable states",
+        );
+    }
+    let mut saw_false = None;
+    let mut saw_unk = false;
+    for (st_idx, st) in reachable_states {
+        match eval_at_state(invariant, *st_idx, st, warnings) {
+            Some(false) => {
+                saw_false = Some(st.id);
+                break;
+            }
+            None => saw_unk = true,
+            Some(true) => {}
+        }
+    }
+    let (status, ce_ids, ev_ref) = if let Some(bad_id) = saw_false {
+        violations.push(RefinementViolation {
+            obligation: "O2_refinement".into(),
+            kind: "contract_property_failed".into(),
+            message: format!("contract property '{id}' ({kind}) failed on implementation net at state {bad_id}"),
+            hole_id: None,
+            sid: None,
+            req_clauses: req.to_vec(),
+            rust_span: None,
+            witness_trace: Vec::new(),
+            expected_spec_ops: Vec::new(),
+        });
+        ("fail", vec![bad_id], format!("impl:counterexample_state(state={bad_id})"))
+    } else if any_truncated || saw_unk {
+        *prop_unknown = true;
+        ("unknown", Vec::new(), format!("impl:inconclusive(states={})", reachable_states.len()))
+    } else {
+        ("pass", Vec::new(), format!("impl:invariant_all(states={})", reachable_states.len()))
+    };
+    let mut o = RefinementObligationResult::simple(
+        id,
+        kind,
+        status,
+        "impl",
+        !any_truncated && status != "unknown",
+        req.to_vec(),
+        Some(ev_ref),
+        format!("impl {kind} status={status}"),
+    );
+    o.counterexample_states = ce_ids;
+    o
 }
 
 #[cfg(test)]
@@ -2384,7 +5056,495 @@ mod tests {
         .expect("verify ok");
         assert_eq!(rep_ok.outcome, "pass", "expected pass: {rep_ok:?}");
         assert!(rep_ok.checks.data_guards);
+        assert_eq!(rep_ok.check_statuses.get("data_guards").map(String::as_str), Some("pass"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r1_rejects_empty_unknown_op_ambiguous_resource_and_cross_module_collision() {
+        let prog: Program = serde_json::from_str(
+            r#"{
+                "program": "r1_mir_test",
+                "version": "4.0.0",
+                "entry": "main::main",
+                "modules": [
+                    {
+                        "name": "main",
+                        "provides": {"resources": [], "functions": ["main"]},
+                        "requires": {"resources": ["mod_a::m", "mod_b::m"], "functions": ["mod_a::work", "mod_b::work"]},
+                        "resources": [],
+                        "protection": [],
+                        "functions": [{
+                            "name": "main",
+                            "kind": "normal",
+                            "body": [
+                                {"sid": "s1", "kind": "scope", "funcs": ["mod_a::work", "mod_b::work"]},
+                                {"sid": "s2", "kind": "return"}
+                            ]
+                        }]
+                    },
+                    {
+                        "name": "mod_a",
+                        "provides": {"resources": ["m"], "functions": ["work"]},
+                        "requires": {"resources": [], "functions": []},
+                        "resources": [{"name": "m", "kind": "sync", "type": "Mutex", "mode": "Sync"}],
+                        "protection": [],
+                        "functions": [{
+                            "name": "work",
+                            "kind": "normal",
+                            "body": [
+                                {"sid": "s1", "kind": "mutex_lock", "resource": "m"},
+                                {"sid": "s2", "kind": "mutex_unlock", "resource": "m"},
+                                {"sid": "s3", "kind": "return"}
+                            ]
+                        }]
+                    },
+                    {
+                        "name": "mod_b",
+                        "provides": {"resources": ["m"], "functions": ["work"]},
+                        "requires": {"resources": [], "functions": []},
+                        "resources": [{"name": "m", "kind": "sync", "type": "Mutex", "mode": "Sync"}],
+                        "protection": [],
+                        "functions": [{
+                            "name": "work",
+                            "kind": "normal",
+                            "body": [
+                                {"sid": "s1", "kind": "mutex_lock", "resource": "m"},
+                                {"sid": "s2", "kind": "mutex_unlock", "resource": "m"},
+                                {"sid": "s3", "kind": "return"}
+                            ]
+                        }]
+                    }
+                ]
+            }"#,
+        )
+        .expect("prog");
+
+        // 1. Empty ImplNet is rejected as invalid (never vacuous pass).
+        let empty_net = ImplNet::default();
+        let rep_empty = verify_refinement_with_project(&prog, &empty_net, None, None, None, None)
+            .expect("empty report");
+        assert_eq!(rep_empty.outcome, "invalid");
+        assert!(!rep_empty.impl_net_valid);
+        assert!(!rep_empty.checks.weak_simulation);
+        assert!(rep_empty.violations.iter().any(|v| v.kind == "invalid_impl_net"));
+
+        // 2. Unknown sync op & ambiguous resource `m` cannot pass silently or project to tau.
+        let bad_op_net: ImplNet = serde_json::from_str(
+            r#"{
+                "schema": "concir-impl-net/1",
+                "states": [
+                    {"id": 0, "initial": true, "completed_functions": []},
+                    {"id": 1, "completed_functions": []},
+                    {"id": 2, "terminal": true, "completed_functions": ["cir_generated::mod_b::work"]}
+                ],
+                "transitions": [
+                    {"id": 0, "observable": true, "op": "mystery_fence", "resource": "mod_a::m"},
+                    {"id": 1, "observable": true, "op": "mutex_lock", "resource": "m"}
+                ],
+                "edges": [
+                    {"from": 0, "to": 1, "transition": 0},
+                    {"from": 1, "to": 2, "transition": 1}
+                ]
+            }"#,
+        )
+        .expect("bad_op_net");
+        let rep_bad = verify_refinement_with_project(&prog, &bad_op_net, None, None, None, None)
+            .expect("bad op report");
+        assert_ne!(rep_bad.outcome, "pass");
+        assert_eq!(rep_bad.check_statuses.get("data_guards").map(String::as_str), Some("not_run"));
+        assert!(rep_bad.violations.iter().any(|v| v.kind == "unknown_sync_op"));
+        assert!(rep_bad.violations.iter().any(|v| v.kind == "ambiguous_resource_mapping"));
+
+        // 3. Cross-module function completion (`mod_b::work` must NOT satisfy `mod_a::work`),
+        //    and per-state `And` evaluation rejects split states A & B.
+        let contract: ContractSpec = serde_json::from_str(
+            r#"{
+                "name": "per_state_mod",
+                "properties": [{"id": "dl", "kind": "deadlock_free"}],
+                "preserved": [{
+                    "kind": "reachable",
+                    "description": "both work complete in same state",
+                    "goal": {
+                        "kind": "and",
+                        "predicates": [
+                            {"kind": "function_completed", "function": "mod_a::work"},
+                            {"kind": "function_completed", "function": "mod_b::work"}
+                        ]
+                    }
+                }]
+            }"#,
+        )
+        .expect("contract");
+        let split_net: ImplNet = serde_json::from_str(
+            r#"{
+                "schema": "concir-impl-net/1",
+                "states": [
+                    {"id": 0, "initial": true, "completed_functions": ["cir_generated::mod_a::work"]},
+                    {"id": 1, "completed_functions": ["cir_generated::mod_b::work"]},
+                    {"id": 2, "terminal": true, "completed_functions": ["cir_generated::mod_b::work"]}
+                ],
+                "transitions": [
+                    {"id": 0, "observable": true, "op": "mutex_lock", "resource": "mod_a::m"},
+                    {"id": 1, "observable": true, "op": "mutex_unlock", "resource": "mod_a::m"}
+                ],
+                "edges": [
+                    {"from": 0, "to": 1, "transition": 0},
+                    {"from": 1, "to": 2, "transition": 1}
+                ]
+            }"#,
+        )
+        .expect("split_net");
+        assert!(!completed_entry_matches("mod_a::work", "cir_generated::mod_b::work"));
+        assert!(completed_entry_matches("mod_a::work", "cir_generated::mod_a::work"));
+        let rep_split = verify_refinement_with_project(
+            &prog,
+            &split_net,
+            Some(&contract),
+            None,
+            None,
+            None,
+        )
+        .expect("split");
+        assert!(!rep_split.checks.preserved_goals);
+        assert!(rep_split.violations.iter().any(|v| v.kind == "missing_preserved_goal"));
+
+        // 4. `Or` passes when one item is achieved; `FunctionCompletedAtLeast` checks counts;
+        //    `HoldsAll` fails when locks are never jointly held and passes when jointly held;
+        //    dangling transition id is `invalid`; truncated net is `unknown`; wrong resource fails.
+        let or_contract: ContractSpec = serde_json::from_str(
+            r#"{
+                "name": "or_and_count_and_holds_all",
+                "properties": [{"id": "dl", "kind": "deadlock_free"}],
+                "preserved": [
+                    {
+                        "kind": "reachable",
+                        "description": "either mod_a::work or mod_b::work",
+                        "goal": {
+                            "kind": "or",
+                            "predicates": [
+                                {"kind": "function_completed", "function": "mod_a::work"},
+                                {"kind": "function_completed", "function": "mod_b::work"}
+                            ]
+                        }
+                    },
+                    {
+                        "kind": "reachable",
+                        "description": "mod_a::work completed twice",
+                        "goal": {"kind": "function_completed_at_least", "function": "mod_a::work", "n": 2}
+                    },
+                    {
+                        "kind": "reachable",
+                        "description": "jointly holds mod_a::m and mod_b::m",
+                        "goal": {"kind": "holds_all", "function": "mod_a::work", "resources": ["mod_a::m", "mod_b::m"]}
+                    }
+                ]
+            }"#,
+        )
+        .expect("or_contract");
+
+        // Insufficient count + non-joint locks -> both fail while `Or` passes.
+        let half_net: ImplNet = serde_json::from_str(
+            r#"{
+                "schema": "concir-impl-net/1",
+                "states": [
+                    {"id": 0, "initial": true, "held_locks": ["mod_a::m"], "completed_functions": ["cir_generated::mod_a::work"], "completed_function_counts": {"cir_generated::mod_a::work": 1}},
+                    {"id": 1, "terminal": true, "held_locks": ["mod_b::m"], "completed_functions": ["cir_generated::mod_a::work"], "completed_function_counts": {"cir_generated::mod_a::work": 1}}
+                ],
+                "transitions": [{"id": 0, "observable": true, "op": "mutex_lock", "resource": "mod_a::m"}],
+                "edges": [{"from": 0, "to": 1, "transition": 0}]
+            }"#,
+        )
+        .expect("half_net");
+        let rep_half = verify_refinement_with_project(&prog, &half_net, Some(&or_contract), None, None, None)
+            .expect("half");
+        assert!(!rep_half.checks.preserved_goals);
+        assert_eq!(
+            rep_half.violations.iter().filter(|v| v.kind == "missing_preserved_goal").count(),
+            2,
+            "expected count and holds_all failures only: {:?}",
+            rep_half.violations
+        );
+
+        // Deduped completed_functions without counts + n=2 -> must report unknown, NOT fail or pass.
+        let n2_only: ContractSpec = serde_json::from_str(
+            r#"{
+                "name": "n2",
+                "properties": [],
+                "preserved": [{"kind": "reachable", "description": "twice", "goal": {"kind": "function_completed_at_least", "function": "mod_a::work", "n": 2}}]
+            }"#,
+        ).unwrap();
+        let dedup_net: ImplNet = serde_json::from_str(
+            r#"{
+                "schema": "concir-impl-net/1",
+                "states": [
+                    {"id": 0, "initial": true, "completed_functions": ["cir_generated::mod_a::work"]},
+                    {"id": 1, "terminal": true, "completed_functions": ["cir_generated::mod_a::work"]}
+                ],
+                "transitions": [{"id": 0, "observable": true, "op": "mutex_lock", "resource": "mod_a::m"}],
+                "edges": [{"from": 0, "to": 1, "transition": 0}]
+            }"#,
+        ).unwrap();
+        let rep_dedup = verify_refinement_with_project(&prog, &dedup_net, Some(&n2_only), None, None, None).unwrap();
+        assert_eq!(rep_dedup.check_statuses.get("preserved_goals").map(String::as_str), Some("unknown"));
+        assert_eq!(rep_dedup.outcome, "unknown");
+
+        // Dangling transition reference -> invalid.
+        let dangling_net: ImplNet = serde_json::from_str(
+            r#"{
+                "schema": "concir-impl-net/1",
+                "states": [{"id": 0, "initial": true}, {"id": 1, "terminal": true}],
+                "transitions": [{"id": 0, "op": "tau"}],
+                "edges": [{"from": 0, "to": 1, "transition": 999}]
+            }"#,
+        ).unwrap();
+        let rep_dang = verify_refinement_with_project(&prog, &dangling_net, None, None, None, None).unwrap();
+        assert_eq!(rep_dang.outcome, "invalid");
+
+        // Truncated net -> unknown (never pass).
+        let trunc_net: ImplNet = serde_json::from_str(
+            r#"{
+                "schema": "concir-impl-net/1",
+                "truncated": true,
+                "states": [
+                    {"id": 0, "initial": true, "completed_functions": ["cir_generated::mod_a::work"]},
+                    {"id": 1, "terminal": true, "completed_functions": ["cir_generated::mod_a::work"]}
+                ],
+                "transitions": [{"id": 0, "observable": true, "op": "mutex_lock", "resource": "mod_a::m"}],
+                "edges": [{"from": 0, "to": 1, "transition": 0}]
+            }"#,
+        ).unwrap();
+        let rep_trunc = verify_refinement_with_project(&prog, &trunc_net, None, None, None, None).unwrap();
+        assert_eq!(rep_trunc.outcome, "unknown");
+    }
+
+    #[test]
+    fn r2_p0_2_lock_attribution_missing_evidence_initial_states_and_truncated_reachable() {
+        let prog: Program = serde_json::from_str(
+            r#"{
+                "version": "4.0.0",
+                "program": "lock_attr",
+                "entry": "main::main",
+                "modules": [{
+                    "name": "main",
+                    "provides": {"resources": ["a", "b"], "functions": ["main", "w1", "w2"]},
+                    "requires": {"resources": [], "functions": []},
+                    "resources": [
+                        {"name": "a", "kind": "sync", "type": "Mutex", "mode": "Sync"},
+                        {"name": "b", "kind": "sync", "type": "Mutex", "mode": "Sync"}
+                    ],
+                    "protection": [],
+                    "functions": [
+                        {
+                            "name": "main",
+                            "kind": "normal",
+                            "body": [
+                                {"sid": "s1", "kind": "scope", "funcs": ["w1", "w2"]},
+                                {"sid": "s2", "kind": "return"}
+                            ]
+                        },
+                        {
+                            "name": "w1",
+                            "kind": "normal",
+                            "body": [
+                                {"sid": "s1", "kind": "mutex_lock", "resource": "a"},
+                                {"sid": "s2", "kind": "mutex_unlock", "resource": "a"},
+                                {"sid": "s3", "kind": "return"}
+                            ]
+                        },
+                        {
+                            "name": "w2",
+                            "kind": "normal",
+                            "body": [
+                                {"sid": "s1", "kind": "mutex_lock", "resource": "b"},
+                                {"sid": "s2", "kind": "mutex_unlock", "resource": "b"},
+                                {"sid": "s3", "kind": "return"}
+                            ]
+                        }
+                    ]
+                }]
+            }"#,
+        )
+        .expect("parse prog");
+
+        let c_holds: ContractSpec = serde_json::from_str(
+            r#"{
+                "name": "holds_w1",
+                "properties": [],
+                "preserved": [{
+                    "kind": "reachable",
+                    "description": "w1 holds both",
+                    "goal": {"kind": "holds_all", "function": "main::w1", "resources": ["main::a", "main::b"]}
+                }]
+            }"#,
+        )
+        .expect("c_holds");
+
+        // Split net with `fn_def_path` infers `w1 -> a`, `w2 -> b`, so `holds_all(w1, [a, b])` fails.
+        let split_net: ImplNet = serde_json::from_str(
+            r#"{
+                "schema": "concir-impl-net/1",
+                "states": [
+                    {"id": 0, "initial": true, "held_locks": []},
+                    {"id": 1, "held_locks": ["main::a"]},
+                    {"id": 2, "held_locks": ["main::a", "main::b"]},
+                    {"id": 3, "held_locks": ["main::a"]},
+                    {"id": 4, "terminal": true, "held_locks": [], "completed_functions": ["main::w1", "main::w2"]}
+                ],
+                "transitions": [
+                    {"id": 0, "observable": true, "op": "mutex_lock", "resource": "main::a", "fn_def_path": "main::w1"},
+                    {"id": 1, "observable": true, "op": "mutex_lock", "resource": "main::b", "fn_def_path": "main::w2"},
+                    {"id": 2, "observable": true, "op": "mutex_unlock", "resource": "main::b", "fn_def_path": "main::w2"},
+                    {"id": 3, "observable": true, "op": "mutex_unlock", "resource": "main::a", "fn_def_path": "main::w1"}
+                ],
+                "edges": [
+                    {"from": 0, "to": 1, "transition": 0},
+                    {"from": 1, "to": 2, "transition": 1},
+                    {"from": 2, "to": 3, "transition": 2},
+                    {"from": 3, "to": 4, "transition": 3}
+                ]
+            }"#,
+        )
+        .expect("split_net");
+        let rep_split = verify_refinement_with_project(&prog, &split_net, Some(&c_holds), None, None, None).unwrap();
+        assert_eq!(rep_split.outcome, "fail");
+        assert_eq!(rep_split.check_statuses.get("preserved_goals").map(String::as_str), Some("fail"));
+
+        // Omitting `held_locks` & `lock_holders` on `always mutex_free(a)` must yield `unknown`.
+        let no_ev_net: ImplNet = serde_json::from_str(
+            r#"{
+                "schema": "concir-impl-net/1",
+                "states": [
+                    {"id": 0, "initial": true},
+                    {"id": 1, "terminal": true}
+                ],
+                "transitions": [
+                    {"id": 0, "observable": true, "op": "mutex_lock", "resource": "main::a", "fn_def_path": "main::w1"}
+                ],
+                "edges": [{"from": 0, "to": 1, "transition": 0}]
+            }"#,
+        )
+        .expect("no_ev_net");
+        let c_free: ContractSpec = serde_json::from_str(
+            r#"{
+                "name": "free_a",
+                "properties": [],
+                "preserved": [{"kind": "always", "description": "a free", "invariant": {"kind": "mutex_free", "resource": "main::a"}}]
+            }"#,
+        ).unwrap();
+        let rep_no_ev = verify_refinement_with_project(&prog, &no_ev_net, Some(&c_free), None, None, None).unwrap();
+        assert_eq!(rep_no_ev.outcome, "unknown");
+        assert_eq!(rep_no_ev.check_statuses.get("preserved_goals").map(String::as_str), Some("unknown"));
+
+        // Truncated Reachable goal without witness must yield `unknown` with zero `missing_preserved_goal`.
+        let c_w1_done: ContractSpec = serde_json::from_str(
+            r#"{
+                "name": "w1_done",
+                "properties": [],
+                "preserved": [{"kind": "reachable", "description": "w1 finishes", "goal": {"kind": "function_completed", "function": "main::w1"}}]
+            }"#,
+        ).unwrap();
+        let mut trunc_split = split_net.clone();
+        trunc_split.truncated = true;
+        trunc_split.states.truncate(2);
+        trunc_split.edges.truncate(1);
+        let rep_trunc = verify_refinement_with_project(&prog, &trunc_split, Some(&c_w1_done), None, None, None).unwrap();
+        assert_eq!(rep_trunc.outcome, "unknown");
+        assert!(!rep_trunc.violations.iter().any(|v| v.kind == "missing_preserved_goal"));
+    }
+
+    #[test]
+    fn r3_no_synthetic_instance_duplicate_instance_id_and_property_obligations() {
+        let prog: Program = serde_json::from_str(
+            r#"{
+                "version": "4.0.0",
+                "program": "r3_attr",
+                "entry": "main::main",
+                "modules": [{
+                    "name": "main",
+                    "resources": [
+                        {"name": "a", "kind": "sync", "type": "Mutex", "mode": "Sync"},
+                        {"name": "b", "kind": "sync", "type": "Mutex", "mode": "Sync"}
+                    ],
+                    "functions": [
+                        {"name": "main", "kind": "normal", "body": [{"sid": "s1", "kind": "spawn", "func": "w1", "handle": "h1"}, {"sid": "s2", "kind": "join", "handle": "h1"}, {"sid": "s3", "kind": "return"}]},
+                        {"name": "w1", "kind": "normal", "body": [
+                            {"sid": "s1", "kind": "mutex_lock", "resource": "a"},
+                            {"sid": "s2", "kind": "mutex_lock", "resource": "b"},
+                            {"sid": "s3", "kind": "mutex_unlock", "resource": "b"},
+                            {"sid": "s4", "kind": "mutex_unlock", "resource": "a"},
+                            {"sid": "s5", "kind": "return"}
+                        ]}
+                    ]
+                }]
+            }"#,
+        ).unwrap();
+
+        let contract: ContractSpec = serde_json::from_str(
+            r#"{
+                "name": "r3_c",
+                "properties": [
+                    {"id": "dl", "kind": "deadlock_free"},
+                    {"id": "no_joint", "kind": "safety", "invariant": {"kind": "never_holds_all", "function": "main::w1", "resources": ["main::a", "main::b"]}}
+                ],
+                "preserved": [
+                    {"id": "joint", "kind": "reachable", "description": "joint", "goal": {"kind": "holds_all", "function": "main::w1", "resources": ["main::a", "main::b"]}}
+                ]
+            }"#,
+        ).unwrap();
+
+        // Missing lock_holders & empty single_instance_functions on same-fn two-lock net -> unknown!
+        let missing_inst: ImplNet = serde_json::from_str(
+            r#"{
+                "schema": "concir-impl-net/1",
+                "states": [
+                    {"id": 0, "initial": true, "held_locks": []},
+                    {"id": 1, "held_locks": ["main::a"]},
+                    {"id": 2, "held_locks": ["main::a", "main::b"]},
+                    {"id": 3, "held_locks": ["main::a"]},
+                    {"id": 4, "terminal": true, "held_locks": [], "completed_functions": ["main::w1"]}
+                ],
+                "transitions": [
+                    {"id": 0, "observable": true, "op": "mutex_lock", "resource": "main::a", "fn_def_path": "main::w1"},
+                    {"id": 1, "observable": true, "op": "mutex_lock", "resource": "main::b", "fn_def_path": "main::w1"},
+                    {"id": 2, "observable": true, "op": "mutex_unlock", "resource": "main::b", "fn_def_path": "main::w1"},
+                    {"id": 3, "observable": true, "op": "mutex_unlock", "resource": "main::a", "fn_def_path": "main::w1"}
+                ],
+                "edges": [
+                    {"from": 0, "to": 1, "transition": 0},
+                    {"from": 1, "to": 2, "transition": 1},
+                    {"from": 2, "to": 3, "transition": 2},
+                    {"from": 3, "to": 4, "transition": 3}
+                ]
+            }"#,
+        ).unwrap();
+        let rep_miss = verify_refinement_with_project(&prog, &missing_inst, Some(&contract), None, None, None).unwrap();
+        assert_eq!(rep_miss.outcome, "unknown", "{rep_miss:?}");
+
+        // Explicit joint lock_holders -> `joint` passes and `no_joint` fails with obligation_results!
+        let mut joint_explicit = missing_inst.clone();
+        joint_explicit.states[2].lock_holders = Some(vec![ImplLockHolder {
+            instance_id: Some("i1".into()),
+            function: "main::w1".into(),
+            held_locks: vec!["main::a".into(), "main::b".into()],
+        }]);
+        let rep_joint = verify_refinement_with_project(&prog, &joint_explicit, Some(&contract), None, None, None).unwrap();
+        assert_eq!(rep_joint.outcome, "fail", "{rep_joint:?}");
+        let nj = rep_joint.obligation_results.iter().find(|o| o.id == "no_joint").unwrap();
+        assert_eq!(nj.status, "fail");
+        assert_eq!(nj.scope, "impl");
+        let j = rep_joint.obligation_results.iter().find(|o| o.id == "joint").unwrap();
+        assert_eq!(j.status, "pass");
+
+        // Duplicate instance_id in one state -> invalid!
+        let mut dup_inst = missing_inst;
+        dup_inst.states[2].lock_holders = Some(vec![
+            ImplLockHolder { instance_id: Some("i1".into()), function: "main::w1".into(), held_locks: vec!["main::a".into()] },
+            ImplLockHolder { instance_id: Some("i1".into()), function: "main::w1".into(), held_locks: vec!["main::b".into()] },
+        ]);
+        let rep_dup = verify_refinement_with_project(&prog, &dup_inst, Some(&contract), None, None, None).unwrap();
+        assert_eq!(rep_dup.outcome, "invalid");
+        assert!(!rep_dup.impl_net_valid);
     }
 }
