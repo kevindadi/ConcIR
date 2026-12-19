@@ -160,6 +160,153 @@ impl ContractSpec {
                         },
                     )
                 }
+                PropertySpec::BeforeCompletion {
+                    id,
+                    witness,
+                    completion,
+                    function,
+                    scope,
+                    ..
+                } => {
+                    let comp_spec = match (completion, function) {
+                        (Some(c), _) => c.clone(),
+                        (None, Some(f)) if !f.trim().is_empty() => PredicateSpec::FunctionCompleted {
+                            function: f.clone(),
+                        },
+                        _ => {
+                            return Err(ContractError::Invalid(format!(
+                                "before_completion '{id}' requires 'completion' or 'function'"
+                            )));
+                        }
+                    };
+                    let target_fn_name = function.as_deref().filter(|s| !s.trim().is_empty()).or_else(|| {
+                        match &comp_spec {
+                            PredicateSpec::FunctionCompleted { function: f } => Some(f.as_str()),
+                            _ => None,
+                        }
+                    });
+                    let target_function = match target_fn_name {
+                        Some(name) => Some(resolve_function(program, default_module, name).map_err(ContractError::Invalid)?),
+                        None => None,
+                    };
+                    if *scope == BeforeCompletionScope::PerInvocation && target_function.is_none() {
+                        return Err(ContractError::Invalid(format!(
+                            "before_completion '{id}' with scope='per_invocation' requires a target 'function'"
+                        )));
+                    }
+                    let scope_label = match scope {
+                        BeforeCompletionScope::Execution => "execution",
+                        BeforeCompletionScope::PerInvocation => "per-invocation",
+                    };
+                    let expl = format!(
+                        "Every {scope_label} reaching {} must witness {} beforehand (non-vacuous).",
+                        comp_spec.explain(),
+                        witness.explain()
+                    );
+                    (
+                        id.clone(),
+                        Property::BeforeCompletion {
+                            witness: resolve(witness)?,
+                            completion: resolve(&comp_spec)?,
+                            target_function,
+                            scope: *scope,
+                            explanation: expl,
+                        },
+                    )
+                }
+                PropertySpec::ActionSequence {
+                    id,
+                    steps,
+                    mode,
+                    completion,
+                    ..
+                } => {
+                    if steps.is_empty() {
+                        return Err(ContractError::Invalid(format!(
+                            "action_sequence property '{id}' must have at least one step"
+                        )));
+                    }
+                    let mut resolved_steps = Vec::with_capacity(steps.len());
+                    for s in steps {
+                        resolved_steps.push(resolve_action_step(s, program, default_module)?);
+                    }
+                    let comp = match completion {
+                        Some(c) => Some(resolve(c)?),
+                        None => None,
+                    };
+                    let step_desc: Vec<String> = steps
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "{}({}{})",
+                                s.op,
+                                s.function.as_deref().unwrap_or("*"),
+                                s.resource
+                                    .as_ref()
+                                    .map(|r| format!(", {r}"))
+                                    .unwrap_or_default()
+                            )
+                        })
+                        .collect();
+                    (
+                        id.clone(),
+                        Property::ActionSequence {
+                            steps: resolved_steps,
+                            mode: *mode,
+                            completion: comp,
+                            explanation: format!(
+                                "Execute action sequence [{}] in order before completion.",
+                                step_desc.join(" -> ")
+                            ),
+                        },
+                    )
+                }
+                PropertySpec::ChannelDelivery {
+                    id,
+                    channel,
+                    sender,
+                    receiver,
+                    expected_value,
+                    completion,
+                    ..
+                } => {
+                    let ch_id = resolve_resource(program, default_module, channel)
+                        .map_err(ContractError::Invalid)?;
+                    expect_kind(program, ch_id, channel, &[ResKind::Channel])
+                        .map_err(ContractError::Invalid)?;
+                    let sender_id = match sender.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(sf) => Some(resolve_function(program, default_module, sf).map_err(ContractError::Invalid)?),
+                        None => None,
+                    };
+                    let recv_id = resolve_function(program, default_module, receiver)
+                        .map_err(ContractError::Invalid)?;
+                    let exp_val = match expected_value {
+                        Some(jv) => Some(resolve_channel_value(program, ch_id, jv).map_err(ContractError::Invalid)?),
+                        None => None,
+                    };
+                    let comp = match completion {
+                        Some(c) => Some(resolve(c)?),
+                        None => None,
+                    };
+                    let sender_desc = sender.as_deref().unwrap_or("*");
+                    let val_desc = expected_value
+                        .as_ref()
+                        .map(|v| format!(" with value {v}"))
+                        .unwrap_or_default();
+                    (
+                        id.clone(),
+                        Property::ChannelDelivery {
+                            channel: ch_id,
+                            sender: sender_id,
+                            receiver: recv_id,
+                            expected_value: exp_val,
+                            completion: comp,
+                            explanation: format!(
+                                "Every execution must deliver a message on '{channel}' from '{sender_desc}' to '{receiver}'{val_desc}."
+                            ),
+                        },
+                    )
+                }
             };
             properties.push(PropertySpecResolved { id, property });
         }
@@ -167,8 +314,12 @@ impl ContractSpec {
         for p in &self.preserved {
             preserved.push(match p {
                 PreservedSpec::Reachable {
-                    description, goal, ..
+                    id,
+                    description,
+                    goal,
+                    ..
                 } => PreservedBehavior {
+                    id: id.clone(),
                     description: description.clone(),
                     behavior: Preserved::Reachable(
                         goal.resolve(program, default_module)
@@ -176,10 +327,12 @@ impl ContractSpec {
                     ),
                 },
                 PreservedSpec::Always {
+                    id,
                     description,
                     invariant,
                     ..
                 } => PreservedBehavior {
+                    id: id.clone(),
                     description: description.clone(),
                     behavior: Preserved::Always(
                         invariant
@@ -342,8 +495,66 @@ pub(super) fn property_id(p: &PropertySpec) -> &str {
         | PropertySpec::Ctl { id, .. }
         | PropertySpec::Ltl { id, .. }
         | PropertySpec::Pattern { id, .. }
-        | PropertySpec::Health { id, .. } => id,
+        | PropertySpec::Health { id, .. }
+        | PropertySpec::BeforeCompletion { id, .. }
+        | PropertySpec::ActionSequence { id, .. }
+        | PropertySpec::ChannelDelivery { id, .. } => id,
     }
+}
+
+fn normalize_action_op(op: &str) -> Result<String, ContractError> {
+    let norm = op.trim().to_ascii_lowercase();
+    let valid = matches!(
+        norm.as_str(),
+        "mutex_lock"
+            | "mutex_unlock"
+            | "rwlock_read"
+            | "rwlock_write"
+            | "rwlock_unlock"
+            | "channel_send"
+            | "channel_recv"
+            | "condvar_wait"
+            | "condvar_notify"
+            | "condvar_notify_all"
+            | "semaphore_acquire"
+            | "semaphore_release"
+            | "spawn"
+            | "join"
+            | "function_completed"
+            | "write_shared"
+            | "read_shared"
+            | "atomic_store"
+            | "atomic_load"
+            | "atomic_cas"
+    );
+    if valid {
+        Ok(norm)
+    } else {
+        Err(ContractError::Invalid(format!(
+            "unsupported action_sequence op '{op}'"
+        )))
+    }
+}
+
+fn resolve_action_step(
+    step: &ActionStepSpec,
+    program: &SemProgram,
+    default_module: concir_sem::ids::ModuleId,
+) -> Result<ActionStep, ContractError> {
+    let op = normalize_action_op(&step.op)?;
+    let function = match &step.function {
+        Some(f) => Some(resolve_function(program, default_module, f).map_err(ContractError::Invalid)?),
+        None => None,
+    };
+    let resource = match &step.resource {
+        Some(r) => Some(resolve_resource(program, default_module, r).map_err(ContractError::Invalid)?),
+        None => None,
+    };
+    Ok(ActionStep {
+        op,
+        function,
+        resource,
+    })
 }
 
 fn validate_assumptions(a: &Assumptions) -> Result<(), ContractError> {
@@ -421,6 +632,19 @@ fn resolve_value(
         return Err(format!("resource '{}' is not a Var/Atomic", r.name));
     }
     let ty = r.ty.as_ref().ok_or("resource has no value type")?;
+    from_json(json, ty)
+}
+
+fn resolve_channel_value(
+    program: &SemProgram,
+    resource: ResourceId,
+    json: &serde_json::Value,
+) -> Result<Value, String> {
+    let r = program.resource(resource);
+    if r.kind != ResKind::Channel {
+        return Err(format!("resource '{}' is not a Channel", r.name));
+    }
+    let ty = r.ty.as_ref().ok_or("channel resource has no value type")?;
     from_json(json, ty)
 }
 

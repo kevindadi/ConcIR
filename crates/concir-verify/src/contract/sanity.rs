@@ -76,6 +76,9 @@ fn is_valid_property_kind(k: &str) -> bool {
             | "ltl"
             | "pattern"
             | "health"
+            | "before_completion"
+            | "action_sequence"
+            | "channel_delivery"
     )
 }
 
@@ -1107,6 +1110,102 @@ pub fn validate_contract_value(
                             }
                         }
                     }
+                }
+            }
+            "before_completion" => {
+                let wit = pobj.get("witness").or_else(|| pobj.get("required"));
+                collect_predicate_refs(
+                    wit,
+                    &mut p_funcs,
+                    &mut p_res,
+                    Some(&mut p_ms),
+                    &mut tree_errors,
+                );
+                check_predicate_resource_compat(wit, &res_kind_map, pid, &mut issues);
+                let comp = pobj.get("completion");
+                let fn_name = pobj
+                    .get("function")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(c) = comp {
+                    collect_predicate_refs(
+                        Some(c),
+                        &mut p_funcs,
+                        &mut p_res,
+                        Some(&mut p_ms),
+                        &mut tree_errors,
+                    );
+                    check_predicate_resource_compat(Some(c), &res_kind_map, pid, &mut issues);
+                } else if let Some(f) = fn_name {
+                    p_funcs.insert(f.to_string());
+                } else {
+                    tree_errors.push(
+                        "before_completion requires 'completion' predicate or non-empty 'function'"
+                            .into(),
+                    );
+                }
+            }
+            "action_sequence" => {
+                match pobj.get("steps").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+                    None => tree_errors.push("action_sequence requires non-empty list 'steps'".into()),
+                    Some(arr) => {
+                        for step in arr {
+                            let Some(sobj) = step.as_object() else {
+                                tree_errors.push("action_sequence step must be an object".into());
+                                continue;
+                            };
+                            let op = sobj
+                                .get("op")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if op.is_empty() {
+                                tree_errors.push("action_sequence step missing 'op'".into());
+                            }
+                            if let Some(f) = sobj.get("function").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                p_funcs.insert(f.to_string());
+                            }
+                            if let Some(r) = sobj.get("resource").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                p_res.insert(r.to_string());
+                            }
+                        }
+                    }
+                }
+                if let Some(comp) = pobj.get("completion") {
+                    if !comp.is_null() {
+                        collect_predicate_refs(
+                            Some(comp),
+                            &mut p_funcs,
+                            &mut p_res,
+                            Some(&mut p_ms),
+                            &mut tree_errors,
+                        );
+                        check_predicate_resource_compat(Some(comp), &res_kind_map, pid, &mut issues);
+                    }
+                }
+            }
+            "channel_delivery" => {
+                match pobj.get("channel").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    Some(ch) => { p_res.insert(ch.to_string()); }
+                    None => tree_errors.push("channel_delivery requires non-empty 'channel'".into()),
+                }
+                if let Some(sf) = pobj.get("sender").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    p_funcs.insert(sf.to_string());
+                }
+                match pobj.get("receiver").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    Some(rf) => { p_funcs.insert(rf.to_string()); }
+                    None => tree_errors.push("channel_delivery requires non-empty 'receiver'".into()),
+                }
+                if let Some(comp) = pobj.get("completion") && !comp.is_null() {
+                    collect_predicate_refs(
+                        Some(comp),
+                        &mut p_funcs,
+                        &mut p_res,
+                        Some(&mut p_ms),
+                        &mut tree_errors,
+                    );
+                    check_predicate_resource_compat(Some(comp), &res_kind_map, pid, &mut issues);
                 }
             }
             _ => {}

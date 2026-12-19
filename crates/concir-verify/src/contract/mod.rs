@@ -10,7 +10,8 @@ pub use sanity::{
     validate_contract_value, SanityIssue, SanityReport, CONTRACT_VALIDATION_SCHEMA,
 };
 pub use spec::{
-    Assumptions, BoundsSpec, ContractError, ContractSpec, PatchScope, PredicateSpec, Preserved,
+    ActionSequenceMode, ActionStep, ActionStepSpec, Assumptions, BeforeCompletionScope,
+    BoundsSpec, ContractError, ContractSpec, PatchScope, PredicateSpec, Preserved,
     PreservedBehavior, PreservedSpec, Property, PropertySpec, PropertySpecResolved,
     VerificationContract,
 };

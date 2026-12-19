@@ -80,6 +80,14 @@ pub struct PropertyResult {
     pub vacuous_antecedents: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
 }
 
 impl PropertyResult {
@@ -91,7 +99,29 @@ impl PropertyResult {
             vacuous: false,
             vacuous_antecedents: Vec::new(),
             explanation: None,
+            kind: None,
+            scope: None,
+            complete: None,
+            evidence_ref: None,
         }
+    }
+
+    fn with_meta(
+        mut self,
+        kind: impl Into<String>,
+        scope: &str,
+        complete: bool,
+        has_diagnostic: bool,
+    ) -> Self {
+        self.kind = Some(kind.into());
+        self.scope = Some(scope.to_string());
+        self.complete = Some(complete);
+        self.evidence_ref = Some(if has_diagnostic {
+            format!("diagnostic:{}", self.id)
+        } else {
+            format!("property:{}", self.id)
+        });
+        self
     }
 }
 
@@ -117,6 +147,27 @@ pub struct VerificationReport {
     /// False when the analysis never started (rejected config/invalid input),
     /// so the assumptions/bounds above are the *requested* values only.
     pub analysis_started: bool,
+    /// Whether Partial-Order Reduction was requested (`--no-por` sets false).
+    #[serde(default)]
+    pub por_requested: bool,
+    /// Whether POR was actually active during graph exploration.
+    #[serde(default)]
+    pub por_effective: bool,
+    /// Explicit reason POR was disabled, when `por_effective` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub por_disabled_reason: Option<String>,
+    /// Number of enabled transitions pruned by POR across explored states.
+    #[serde(default)]
+    pub por_pruned_transitions: usize,
+    /// True when state/depth/step bounds truncated exploration before fixpoint.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Explicit reason exploration truncated, if `truncated` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
+    /// Number of unexpanded / boundary frontier states left in the explored graph.
+    #[serde(default)]
+    pub frontier_state_count: usize,
 }
 
 impl VerificationReport {
@@ -212,6 +263,9 @@ fn collect_pred_visibility(p: &Predicate, vis: &mut PorVisibility) {
                 vis.visible_sids.insert((func, sid));
             }
         }
+        Predicate::HoldsAll { func, .. } | Predicate::NeverHoldsAll { func, .. } => {
+            vis.visible_functions.insert(*func);
+        }
         Predicate::Not(inner) => collect_pred_visibility(inner, vis),
         Predicate::And(ps) | Predicate::Or(ps) => {
             for sub in ps {
@@ -222,7 +276,10 @@ fn collect_pred_visibility(p: &Predicate, vis: &mut PorVisibility) {
     }
 }
 
-fn por_options_for_contract(contract: &VerificationContract, allow_por: bool) -> ExploreOptions {
+fn por_disabled_reason(contract: &VerificationContract, allow_por: bool) -> Option<String> {
+    if !allow_por {
+        return Some("disabled_by_caller (--no-por)".to_string());
+    }
     let uses_next = contract.properties.iter().any(|p| match &p.property {
         Property::Ctl { formula, .. } => ctl_uses_next(formula),
         Property::Ltl { formula, .. } | Property::PatternLtl { formula, .. } => {
@@ -230,15 +287,81 @@ fn por_options_for_contract(contract: &VerificationContract, allow_por: bool) ->
         }
         _ => false,
     });
+    if uses_next {
+        return Some("next_step_operator_present".to_string());
+    }
+    let has_branching = contract.properties.iter().any(|p| {
+        matches!(
+            p.property,
+            Property::Ctl { .. } | Property::AlwaysReachable { .. }
+        )
+    });
+    if has_branching {
+        return Some("branching_time_ctl_or_ag_ef_property".to_string());
+    }
+    let has_fair_ltl = contract.properties.iter().any(|p| match &p.property {
+        Property::Ltl { fairness, .. } | Property::PatternLtl { fairness, .. } => {
+            !fairness.is_empty()
+        }
+        _ => false,
+    });
+    if has_fair_ltl {
+        return Some("fair_ltl_fairness_constraints".to_string());
+    }
+    let has_branching_or_fair_health = contract.properties.iter().any(|p| match &p.property {
+        Property::Health { checks, .. } => checks.iter().any(|k| {
+            matches!(
+                k,
+                unipn::analysis::obligations::BugKind::PartialDeadlock
+                    | unipn::analysis::obligations::BugKind::LostWakeup
+                    | unipn::analysis::obligations::BugKind::WakeStarvation
+                    | unipn::analysis::obligations::BugKind::AcquireStarvation
+            )
+        }),
+        _ => false,
+    });
+    if has_branching_or_fair_health {
+        return Some("health_branching_or_fair_obligation".to_string());
+    }
+    if contract
+        .properties
+        .iter()
+        .any(|p| matches!(p.property, Property::ActionSequence { .. }))
+    {
+        return Some("action_sequence_order_property".to_string());
+    }
+    if contract
+        .properties
+        .iter()
+        .any(|p| matches!(p.property, Property::BeforeCompletion { .. }))
+    {
+        return Some("before_completion_witness_property".to_string());
+    }
+    if contract
+        .properties
+        .iter()
+        .any(|p| matches!(p.property, Property::ChannelDelivery { .. }))
+    {
+        return Some("channel_delivery_causality_property".to_string());
+    }
+    None
+}
+
+fn por_options_for_contract(
+    contract: &VerificationContract,
+    allow_por: bool,
+) -> (ExploreOptions, Option<String>) {
+    let reason = por_disabled_reason(contract, allow_por);
     let mut vis = PorVisibility::default();
     for pred in contract.predicates() {
         collect_pred_visibility(pred, &mut vis);
     }
-    ExploreOptions {
+    let opts = ExploreOptions {
         stop_on_boundary_limit: false,
-        enable_por: allow_por && !uses_next,
+        enable_por: reason.is_none(),
         por_visibility: vis,
-    }
+    };
+    (opts, reason)
 }
 
 /// Verify a program against a fixed contract with the given engine.
@@ -257,7 +380,8 @@ pub fn verify_with_por<S: TransitionSystem>(
 ) -> VerificationReport {
     let bounds = &contract.bounds;
     let program = system.program();
-    let opts = por_options_for_contract(contract, enable_por);
+    let (opts, por_disabled_reason) = por_options_for_contract(contract, enable_por);
+    let por_effective = opts.enable_por;
 
     let out = explore_system(system, bounds, &opts);
     if let Some(err) = out.init_error {
@@ -270,11 +394,17 @@ pub fn verify_with_por<S: TransitionSystem>(
         r.contract_fingerprint = contract_fingerprint(contract);
         r.assumptions = contract.assumptions.clone();
         r.bounds = contract.bounds.clone();
+        r.por_requested = enable_por;
+        r.por_effective = por_effective;
+        r.por_disabled_reason = por_disabled_reason;
         return r;
     }
 
     let graph = out.graph;
     let truncated = out.truncated;
+    let truncation_reason = out.truncation_reason;
+    let frontier_state_count = out.frontier_states.len();
+    let por_pruned_transitions = out.por_pruned_transitions;
     let unsupported = out.unsupported;
     let invalid = out.invalid;
     let boundary_events = out.boundary_events;
@@ -287,6 +417,7 @@ pub fn verify_with_por<S: TransitionSystem>(
     let mut results = Vec::new();
 
     for prop in &contract.properties {
+        let diag_before = diagnostics.len();
         let result = properties::check_property(
             system,
             program,
@@ -296,13 +427,32 @@ pub fn verify_with_por<S: TransitionSystem>(
             complete,
             &mut diagnostics,
         );
-        results.push(result);
+        let pkind = match &prop.property {
+            Property::Safety { .. } => "safety",
+            Property::DeadlockFree => "deadlock_free",
+            Property::Reachability { .. } => "reachability",
+            Property::AlwaysReachable { .. } => "always_reachable",
+            Property::Unreachable { .. } => "unreachable",
+            Property::Ctl { .. } => "ctl",
+            Property::Ltl { .. } => "ltl",
+            Property::PatternLtl { .. } => "pattern",
+            Property::Health { .. } => "health",
+            Property::BeforeCompletion { .. } => "before_completion",
+            Property::ActionSequence { .. } => "action_sequence",
+            Property::ChannelDelivery { .. } => "channel_delivery",
+        };
+        let has_diag = diagnostics.len() > diag_before;
+        results.push(result.with_meta(pkind, "model", complete, has_diag));
     }
 
     // Preserved behaviour is checked as part of the contract: a violation is a
-    // contract failure, reported under a synthetic property id.
+    // contract failure, reported under its explicit id or a synthetic property id.
     for preserved in &contract.preserved {
-        let pid = format!("preserved: {}", preserved.description);
+        let pid = preserved
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("preserved: {}", preserved.description));
+        let diag_before = diagnostics.len();
         match &preserved.behavior {
             Preserved::Reachable(goal) => {
                 let found = graph.states.iter().any(|s| system.satisfied(s, goal));
@@ -343,11 +493,15 @@ pub fn verify_with_por<S: TransitionSystem>(
                         triage_category: Some("unreachable_goal".to_string()),
                     });
                 }
-                results.push(PropertyResult::simple(
-                    pid,
-                    outcome,
-                    format!("preserved reachability: {}", goal.description()),
-                ));
+                let has_diag = diagnostics.len() > diag_before;
+                results.push(
+                    PropertyResult::simple(
+                        pid,
+                        outcome,
+                        format!("preserved reachability: {}", goal.description()),
+                    )
+                    .with_meta("preserved_reachable", "model", complete, has_diag),
+                );
             }
             Preserved::Always(invariant) => {
                 let violated = graph
@@ -371,11 +525,15 @@ pub fn verify_with_por<S: TransitionSystem>(
                         complete,
                     ));
                 }
-                results.push(PropertyResult::simple(
-                    pid,
-                    outcome,
-                    format!("preserved invariant: {}", invariant.description()),
-                ));
+                let has_diag = diagnostics.len() > diag_before;
+                results.push(
+                    PropertyResult::simple(
+                        pid,
+                        outcome,
+                        format!("preserved invariant: {}", invariant.description()),
+                    )
+                    .with_meta("preserved_always", "model", complete, has_diag),
+                );
             }
         }
     }
@@ -407,6 +565,13 @@ pub fn verify_with_por<S: TransitionSystem>(
         assumptions: contract.assumptions.clone(),
         bounds: contract.bounds.clone(),
         analysis_started: true,
+        por_requested: enable_por,
+        por_effective,
+        por_disabled_reason,
+        por_pruned_transitions,
+        truncated,
+        truncation_reason,
+        frontier_state_count,
     }
 }
 
@@ -485,6 +650,13 @@ impl VerificationReport {
             assumptions: Default::default(),
             bounds: concir_sem::outcome::AnalysisBounds::default(),
             analysis_started: false,
+            por_requested: false,
+            por_effective: false,
+            por_disabled_reason: None,
+            por_pruned_transitions: 0,
+            truncated: false,
+            truncation_reason: None,
+            frontier_state_count: 0,
         }
     }
 }

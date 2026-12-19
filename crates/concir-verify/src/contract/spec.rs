@@ -180,6 +180,76 @@ pub enum PropertySpec {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         req: Vec<String>,
     },
+    /// Every execution reaching `completion` must have witnessed `witness` beforehand,
+    /// and at least one execution must reach both `witness` and `completion` (non-vacuous).
+    /// `scope = "execution"` preserves R3 path-wide semantics; `scope = "per_invocation"`
+    /// tracks each dynamic `(thread, frame)` activation of `function` independently.
+    BeforeCompletion {
+        id: String,
+        #[serde(alias = "required")]
+        witness: PredicateSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion: Option<PredicateSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        function: Option<String>,
+        #[serde(default)]
+        scope: BeforeCompletionScope,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        req: Vec<String>,
+    },
+    /// Functional action-sequence monitor: all completed/terminal executions must execute
+    /// `steps` in order, and at least one execution must complete the full sequence.
+    ActionSequence {
+        id: String,
+        steps: Vec<ActionStepSpec>,
+        #[serde(default)]
+        mode: ActionSequenceMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion: Option<PredicateSpec>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        req: Vec<String>,
+    },
+    /// Causal message-delivery monitor over a channel: every completed execution must
+    /// witness `receiver` receiving a message that originated from `sender` (when set)
+    /// and whose received value equals `expected_value` (when set) at the recv step.
+    ChannelDelivery {
+        id: String,
+        channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<String>,
+        receiver: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_value: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion: Option<PredicateSpec>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        req: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BeforeCompletionScope {
+    #[default]
+    Execution,
+    PerInvocation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionSequenceMode {
+    #[default]
+    Subsequence,
+    Strict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionStepSpec {
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
 /// An observable behaviour a patch must preserve.
@@ -188,6 +258,8 @@ pub enum PropertySpec {
 pub enum PreservedSpec {
     /// `goal` must remain reachable.
     Reachable {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         description: String,
         goal: PredicateSpec,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -195,6 +267,8 @@ pub enum PreservedSpec {
     },
     /// `invariant` must remain true in every reachable state.
     Always {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         description: String,
         invariant: PredicateSpec,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -317,10 +391,39 @@ pub enum Property {
         checks: Vec<BugKind>,
         explanation: String,
     },
+    BeforeCompletion {
+        witness: Predicate,
+        completion: Predicate,
+        target_function: Option<concir_sem::ids::FunctionId>,
+        scope: BeforeCompletionScope,
+        explanation: String,
+    },
+    ActionSequence {
+        steps: Vec<ActionStep>,
+        mode: ActionSequenceMode,
+        completion: Option<Predicate>,
+        explanation: String,
+    },
+    ChannelDelivery {
+        channel: concir_sem::ids::ResourceId,
+        sender: Option<concir_sem::ids::FunctionId>,
+        receiver: concir_sem::ids::FunctionId,
+        expected_value: Option<concir_sem::value::Value>,
+        completion: Option<Predicate>,
+        explanation: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionStep {
+    pub op: String,
+    pub function: Option<concir_sem::ids::FunctionId>,
+    pub resource: Option<concir_sem::ids::ResourceId>,
 }
 
 #[derive(Debug, Clone)]
 pub struct PreservedBehavior {
+    pub id: Option<String>,
     pub description: String,
     pub behavior: Preserved,
 }
@@ -457,6 +560,24 @@ fn collect_property_predicates<'a>(p: &'a Property, out: &mut Vec<&'a Predicate>
             }
         }
         Property::Health { .. } => {}
+        Property::BeforeCompletion {
+            witness,
+            completion,
+            ..
+        } => {
+            out.push(witness);
+            out.push(completion);
+        }
+        Property::ActionSequence { completion, .. } => {
+            if let Some(c) = completion {
+                out.push(c);
+            }
+        }
+        Property::ChannelDelivery { completion, .. } => {
+            if let Some(c) = completion {
+                out.push(c);
+            }
+        }
     }
 }
 

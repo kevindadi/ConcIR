@@ -36,6 +36,22 @@ pub(super) fn report_early(
         assumptions: Default::default(),
         bounds: concir_sem::outcome::AnalysisBounds::default(),
         analysis_started: false,
+        por_requested: false,
+        por_effective: false,
+        por_disabled_reason: None,
+        por_pruned_transitions: 0,
+        truncated: false,
+        truncation_reason: None,
+        frontier_state_count: 0,
+    }
+}
+
+pub(super) fn frontier_reachable_set<S>(graph: &StateGraph<S>) -> HashSet<usize> {
+    let roots = graph.frontier_states();
+    if roots.is_empty() {
+        HashSet::new()
+    } else {
+        reverse_reachable(graph, &roots)
     }
 }
 

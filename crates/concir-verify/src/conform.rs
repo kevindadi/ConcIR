@@ -45,6 +45,10 @@ pub struct Conformance {
     pub post_join_main_ops: Vec<String>,
     /// Channel operations observed through a wrapper mutex (ignored as events).
     pub wrapper_ops: Vec<String>,
+    #[serde(default)]
+    pub prefix_conformant: bool,
+    #[serde(default)]
+    pub empty_trace: bool,
 }
 
 fn op_of(
@@ -491,9 +495,35 @@ pub fn conform_events(
                     sids_total: total,
                 },
                 detail: Some(format!("initial state: {e}")),
+                prefix_conformant: false,
+                empty_trace: trace.is_empty(),
             };
         }
     };
+    if trace.is_empty() {
+        return Conformance {
+            status: if total > 0 { "empty_trace" } else { "conformant" }.into(),
+            events: 0,
+            post_join_main_ops,
+            wrapper_ops,
+            event_index: None,
+            expected: vec![],
+            got: None,
+            coverage: Coverage {
+                sids_seen: 0,
+                sids_total: total,
+            },
+            detail: if total > 0 {
+                Some(format!(
+                    "trace contains 0 events while model has {total} observable statement(s)"
+                ))
+            } else {
+                None
+            },
+            prefix_conformant: true,
+            empty_trace: true,
+        };
+    }
     let mut tags0: BTreeMap<String, ThreadId> = BTreeMap::new();
     tags0.insert("t0".into(), ThreadId(0));
     let mut frontier: Vec<(MachineState, BTreeMap<String, ThreadId>)> = vec![(initial, tags0)];
@@ -540,6 +570,8 @@ pub fn conform_events(
                     coverage: Coverage { sids_seen: seen.len(), sids_total: total },
                     detail: Some(format!(
                         "kind={kind}: event {op} on {resource:?} does not match sid {sid}")),
+                    prefix_conformant: false,
+                    empty_trace: false,
                 };
             }
         }
@@ -565,6 +597,8 @@ pub fn conform_events(
                 } else {
                     format!("thread {tag} emitted unknown sid {sid}")
                 }),
+                prefix_conformant: false,
+                empty_trace: false,
             };
         }
         if op_resource {
@@ -623,6 +657,8 @@ pub fn conform_events(
                     coverage: Coverage { sids_seen: seen.len(), sids_total: total },
                     detail: Some(format!(
                         "no enabled model step matches {op} on {resource:?} at event {k}")),
+                    prefix_conformant: false,
+                    empty_trace: false,
                 };
             }
             let mut seen_states: HashSet<String> = HashSet::new();
@@ -673,6 +709,8 @@ pub fn conform_events(
                 detail: Some(format!(
                     "event for unknown thread tag {tag} before it was spawned"
                 )),
+                prefix_conformant: false,
+                empty_trace: false,
             };
         }
         if next.is_empty() {
@@ -702,6 +740,8 @@ pub fn conform_events(
                 detail: Some(format!(
                     "no model path matches event {k} ({tag} {sid}){dump}"
                 )),
+                prefix_conformant: false,
+                empty_trace: false,
             };
         }
         let mut seen_states: HashSet<String> = HashSet::new();
@@ -729,5 +769,7 @@ pub fn conform_events(
             sids_total: total,
         },
         detail: None,
+        prefix_conformant: true,
+        empty_trace: false,
     }
 }

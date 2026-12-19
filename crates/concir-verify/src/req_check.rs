@@ -1384,6 +1384,15 @@ pub fn check_req_program(
                     vacuous: false,
                     vacuous_antecedents: Vec::new(),
                 },
+                PropertySpec::BeforeCompletion { id, .. }
+                | PropertySpec::ActionSequence { id, .. }
+                | PropertySpec::ChannelDelivery { id, .. } => ReqPropertyResult {
+                    id: id.clone(),
+                    outcome: "skipped".into(),
+                    detail: "functional action/completion obligation applies to design/implementation net N_code".into(),
+                    vacuous: false,
+                    vacuous_antecedents: Vec::new(),
+                },
             };
 
             match prop_res.outcome.as_str() {

@@ -111,6 +111,98 @@ impl ContractSpec {
                         ),
                     }
                 }
+                PropertySpec::BeforeCompletion {
+                    id,
+                    witness,
+                    completion,
+                    function,
+                    scope,
+                    req,
+                } => {
+                    let comp_desc = match (completion, function) {
+                        (Some(c), _) => c.explain(),
+                        (None, Some(f)) => format!("function '{f}' has completed"),
+                        (None, None) => "completion".to_string(),
+                    };
+                    let scope_desc = match scope {
+                        crate::contract::BeforeCompletionScope::Execution => "execution",
+                        crate::contract::BeforeCompletionScope::PerInvocation => "invocation",
+                    };
+                    PropertyExplanation {
+                        id: id.clone(),
+                        kind: "before_completion".to_string(),
+                        req: req.clone(),
+                        non_vacuous: true,
+                        explanation: format!(
+                            "Every {scope_desc} reaching {comp_desc} must witness {} beforehand.",
+                            witness.explain()
+                        ),
+                    }
+                }
+                PropertySpec::ActionSequence {
+                    id,
+                    steps,
+                    mode: _,
+                    completion,
+                    req,
+                } => {
+                    let step_str: Vec<String> = steps
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "{}({}{})",
+                                s.op,
+                                s.function.as_deref().unwrap_or("*"),
+                                s.resource
+                                    .as_ref()
+                                    .map(|r| format!(", {r}"))
+                                    .unwrap_or_default()
+                            )
+                        })
+                        .collect();
+                    let comp_str = completion
+                        .as_ref()
+                        .map(|c| format!(" before {}", c.explain()))
+                        .unwrap_or_default();
+                    PropertyExplanation {
+                        id: id.clone(),
+                        kind: "action_sequence".to_string(),
+                        req: req.clone(),
+                        non_vacuous: true,
+                        explanation: format!(
+                            "Action sequence [{}] executes in order{comp_str}.",
+                            step_str.join(" -> ")
+                        ),
+                    }
+                }
+                PropertySpec::ChannelDelivery {
+                    id,
+                    channel,
+                    sender,
+                    receiver,
+                    expected_value,
+                    completion,
+                    req,
+                } => {
+                    let sdesc = sender.as_deref().unwrap_or("*");
+                    let vdesc = expected_value
+                        .as_ref()
+                        .map(|v| format!(" with value {v}"))
+                        .unwrap_or_default();
+                    let comp_str = completion
+                        .as_ref()
+                        .map(|c| format!(" before {}", c.explain()))
+                        .unwrap_or_default();
+                    PropertyExplanation {
+                        id: id.clone(),
+                        kind: "channel_delivery".to_string(),
+                        req: req.clone(),
+                        non_vacuous: true,
+                        explanation: format!(
+                            "Receiver '{receiver}' receives a message on '{channel}' sent by '{sdesc}'{vdesc}{comp_str}."
+                        ),
+                    }
+                }
             })
             .collect();
 
@@ -119,10 +211,12 @@ impl ContractSpec {
             .iter()
             .map(|p| match p {
                 PreservedSpec::Reachable {
+                    id,
                     description,
                     goal,
                     req,
                 } => PreservedExplanation {
+                    id: id.clone(),
                     description: description.clone(),
                     req: req.clone(),
                     explanation: format!(
@@ -132,10 +226,12 @@ impl ContractSpec {
                     ),
                 },
                 PreservedSpec::Always {
+                    id,
                     description,
                     invariant,
                     req,
                 } => PreservedExplanation {
+                    id: id.clone(),
                     description: description.clone(),
                     req: req.clone(),
                     explanation: format!(
@@ -168,6 +264,8 @@ pub struct PropertyExplanation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreservedExplanation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub description: String,
     pub req: Vec<String>,
     pub explanation: String,
