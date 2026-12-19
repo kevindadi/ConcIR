@@ -105,6 +105,56 @@ impl<'a> TransitionSystem for Interpreter<'a> {
     fn satisfied(&self, state: &MachineState, predicate: &Predicate) -> bool {
         self.satisfied_impl(state, predicate)
     }
+    fn active_invocations(
+        &self,
+        state: &MachineState,
+        func: concir_sem::ids::FunctionId,
+    ) -> Vec<(concir_sem::ids::ThreadId, concir_sem::ids::FrameId)> {
+        self.active_invocations_impl(state, func)
+    }
+    fn invocation_satisfies(
+        &self,
+        state: &MachineState,
+        thread: concir_sem::ids::ThreadId,
+        frame: concir_sem::ids::FrameId,
+        target_func: concir_sem::ids::FunctionId,
+        predicate: &Predicate,
+    ) -> bool {
+        self.invocation_satisfies_impl(state, thread, frame, target_func, predicate)
+    }
+    fn channel_buffer(
+        &self,
+        state: &MachineState,
+        channel: concir_sem::ids::ResourceId,
+    ) -> Vec<concir_sem::value::Value> {
+        self.channel_buffer_impl(state, channel)
+    }
+    fn pending_send_value(
+        &self,
+        state: &MachineState,
+        thread: concir_sem::ids::ThreadId,
+        channel: concir_sem::ids::ResourceId,
+    ) -> Option<concir_sem::value::Value> {
+        self.pending_send_value_impl(state, thread, channel)
+    }
+    fn eval_channel_send_expr(
+        &self,
+        state: &MachineState,
+        thread: concir_sem::ids::ThreadId,
+        func: concir_sem::ids::FunctionId,
+        pc: usize,
+    ) -> Option<concir_sem::value::Value> {
+        self.eval_channel_send_expr_impl(state, thread, func, pc)
+    }
+    fn read_recv_dst_value(
+        &self,
+        state: &MachineState,
+        thread: concir_sem::ids::ThreadId,
+        func: concir_sem::ids::FunctionId,
+        pc: usize,
+    ) -> Option<Option<concir_sem::value::Value>> {
+        self.read_recv_dst_value_impl(state, thread, func, pc)
+    }
     fn canonical(&self, state: &MachineState) -> String {
         canonical::render_state(self.program, state, &|v| v.canonical())
     }

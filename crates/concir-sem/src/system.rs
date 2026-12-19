@@ -250,6 +250,67 @@ pub trait TransitionSystem {
     /// Evaluate a predicate against a state.
     fn satisfied(&self, state: &Self::State, predicate: &Predicate) -> bool;
 
+    /// Active `(thread, frame)` invocations currently executing `func` across
+    /// all live threads (including non-top frames on call stacks).
+    fn active_invocations(
+        &self,
+        _state: &Self::State,
+        _func: FunctionId,
+    ) -> Vec<(ThreadId, crate::ids::FrameId)> {
+        Vec::new()
+    }
+
+    /// Evaluate `predicate` scoped to a specific active invocation `(thread, frame)`
+    /// of `target_func` (innermost active frame matching `target_func` on `thread`).
+    fn invocation_satisfies(
+        &self,
+        state: &Self::State,
+        _thread: ThreadId,
+        _frame: crate::ids::FrameId,
+        _target_func: FunctionId,
+        predicate: &Predicate,
+    ) -> bool {
+        self.satisfied(state, predicate)
+    }
+
+    /// Snapshot FIFO buffered values currently inside `channel`.
+    fn channel_buffer(&self, _state: &Self::State, _channel: ResourceId) -> Vec<Value> {
+        Vec::new()
+    }
+
+    /// If `thread` is currently blocked trying to send on `channel`, return the sent value.
+    fn pending_send_value(
+        &self,
+        _state: &Self::State,
+        _thread: ThreadId,
+        _channel: ResourceId,
+    ) -> Option<Value> {
+        None
+    }
+
+    /// Evaluate the send expression of `SemOp::ChannelSend` at `(func, pc)` in `thread`'s frame.
+    fn eval_channel_send_expr(
+        &self,
+        _state: &Self::State,
+        _thread: ThreadId,
+        _func: FunctionId,
+        _pc: usize,
+    ) -> Option<Value> {
+        None
+    }
+
+    /// Read the destination slot value of `SemOp::ChannelRecv` at `(func, pc)` in `dst` state.
+    /// Returns `Some(None)` if destination is `Discard`, `Some(Some(val))` if readable, `None` otherwise.
+    fn read_recv_dst_value(
+        &self,
+        _state: &Self::State,
+        _thread: ThreadId,
+        _func: FunctionId,
+        _pc: usize,
+    ) -> Option<Option<Value>> {
+        None
+    }
+
     /// Human-readable rendering of the complete state (diagnostics only).
     fn canonical(&self, state: &Self::State) -> String;
 

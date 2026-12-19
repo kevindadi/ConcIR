@@ -332,4 +332,166 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    pub(super) fn active_invocations_impl(
+        &self,
+        state: &MachineState,
+        func: concir_sem::ids::FunctionId,
+    ) -> Vec<(concir_sem::ids::ThreadId, concir_sem::ids::FrameId)> {
+        let mut out = Vec::new();
+        for t in state.threads.values() {
+            if t.status == ThreadStatus::Finished {
+                continue;
+            }
+            for &fid in &t.stack {
+                if let Some(fr) = state.store.frames.get(&fid)
+                    && fr.function == func
+                {
+                    out.push((t.id, fid));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    pub(super) fn invocation_satisfies_impl(
+        &self,
+        state: &MachineState,
+        thread: concir_sem::ids::ThreadId,
+        frame: concir_sem::ids::FrameId,
+        target_func: concir_sem::ids::FunctionId,
+        predicate: &Predicate,
+    ) -> bool {
+        let Some(t) = state.threads.get(&thread) else {
+            return false;
+        };
+        if t.status == ThreadStatus::Finished {
+            return false;
+        }
+        let is_innermost = t
+            .stack
+            .iter()
+            .rev()
+            .find(|fid| {
+                state
+                    .store
+                    .frames
+                    .get(fid)
+                    .is_some_and(|fr| fr.function == target_func)
+            })
+            .is_some_and(|&fid| fid == frame);
+        if !is_innermost {
+            return false;
+        }
+        match predicate {
+            Predicate::HoldsAll { func, resources } => {
+                let executes = *func == target_func
+                    || t.stack.iter().any(|fid| {
+                        state
+                            .store
+                            .frames
+                            .get(fid)
+                            .is_some_and(|fr| fr.function == *func)
+                    });
+                executes && resources.iter().all(|r| self.thread_holds(state, t.id, *r))
+            }
+            Predicate::NeverHoldsAll { func, resources } => {
+                let executes = *func == target_func
+                    || t.stack.iter().any(|fid| {
+                        state
+                            .store
+                            .frames
+                            .get(fid)
+                            .is_some_and(|fr| fr.function == *func)
+                    });
+                !(executes && resources.iter().all(|r| self.thread_holds(state, t.id, *r)))
+            }
+            Predicate::Not(p) => !self.invocation_satisfies_impl(state, thread, frame, target_func, p),
+            Predicate::And(ps) => ps
+                .iter()
+                .all(|p| self.invocation_satisfies_impl(state, thread, frame, target_func, p)),
+            Predicate::Or(ps) => ps
+                .iter()
+                .any(|p| self.invocation_satisfies_impl(state, thread, frame, target_func, p)),
+            other => self.satisfied_impl(state, other),
+        }
+    }
+
+    pub(super) fn channel_buffer_impl(
+        &self,
+        state: &MachineState,
+        channel: concir_sem::ids::ResourceId,
+    ) -> Vec<concir_sem::value::Value> {
+        state
+            .store
+            .channels
+            .get(&channel)
+            .map(|c| c.buffer.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn pending_send_value_impl(
+        &self,
+        state: &MachineState,
+        thread: concir_sem::ids::ThreadId,
+        channel: concir_sem::ids::ResourceId,
+    ) -> Option<concir_sem::value::Value> {
+        state
+            .store
+            .channels
+            .get(&channel)?
+            .pending_send
+            .iter()
+            .find(|p| p.thread == thread)
+            .map(|p| p.value.clone())
+    }
+
+    pub(super) fn eval_channel_send_expr_impl(
+        &self,
+        state: &MachineState,
+        thread: concir_sem::ids::ThreadId,
+        func: concir_sem::ids::FunctionId,
+        pc: usize,
+    ) -> Option<concir_sem::value::Value> {
+        let t = state.threads.get(&thread)?;
+        let fid = t
+            .stack
+            .iter()
+            .rev()
+            .copied()
+            .find(|fid| state.store.frames.get(fid).is_some_and(|f| f.function == func))?;
+        match self.program.function(func).body.get(pc).map(|s| &s.op) {
+            Some(concir_sem::program::SemOp::ChannelSend { value, .. }) => {
+                self.eval(state, fid, value, "channel_send").ok()
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn read_recv_dst_value_impl(
+        &self,
+        state: &MachineState,
+        thread: concir_sem::ids::ThreadId,
+        func: concir_sem::ids::FunctionId,
+        pc: usize,
+    ) -> Option<Option<concir_sem::value::Value>> {
+        let dst = match self.program.function(func).body.get(pc).map(|s| &s.op) {
+            Some(concir_sem::program::SemOp::ChannelRecv { dst, .. }) => *dst,
+            _ => return None,
+        };
+        match dst {
+            concir_sem::ids::SlotRef::Discard => Some(None),
+            concir_sem::ids::SlotRef::Shared(r) => Some(state.store.read_shared(r).cloned()),
+            concir_sem::ids::SlotRef::Local(slot) => {
+                let t = state.threads.get(&thread)?;
+                let fid = t
+                    .stack
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|fid| state.store.frames.get(fid).is_some_and(|f| f.function == func))?;
+                Some(state.store.frames.get(&fid)?.locals.get(&slot).cloned())
+            }
+        }
+    }
 }

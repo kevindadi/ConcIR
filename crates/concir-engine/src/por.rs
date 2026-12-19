@@ -96,8 +96,7 @@ pub fn action_sig_for_step(
     };
 
     let mut is_visible = vis.visible_functions.contains(&func)
-        || vis.visible_sids.contains(&(func, sid_idx))
-        || !stmt.req.is_empty() && false;
+        || vis.visible_sids.contains(&(func, sid_idx));
     if let Some(m) = &stmt.milestone {
         if vis.visible_milestones.is_empty() || vis.visible_milestones.contains(m) {
             is_visible = true;

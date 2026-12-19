@@ -21,6 +21,16 @@ pub struct StateGraph<S> {
     pub processed: Vec<bool>,
 }
 
+impl<S> StateGraph<S> {
+    /// Return indices of explored states whose outgoing transition set is incomplete
+    /// (unprocessed states left on BFS queue or states hitting a boundary event).
+    pub fn frontier_states(&self) -> Vec<usize> {
+        (0..self.states.len())
+            .filter(|&i| !self.processed[i] || self.had_boundary[i])
+            .collect()
+    }
+}
+
 /// Options controlling bounded graph exploration.
 #[derive(Debug, Clone, Default)]
 pub struct ExploreOptions {
@@ -38,10 +48,13 @@ pub struct ExploreOptions {
 pub struct ExploreOutcome<S> {
     pub graph: StateGraph<S>,
     pub transitions_explored: usize,
+    pub por_pruned_transitions: usize,
+    pub frontier_states: Vec<usize>,
     pub boundary_events: Vec<BoundaryEvent>,
     pub unsupported: Vec<Unsupported>,
     pub invalid: Vec<Invalid>,
     pub truncated: bool,
+    pub truncation_reason: Option<String>,
     pub init_error: Option<BackendError>,
 }
 
@@ -66,6 +79,7 @@ pub fn explore_system<S: TransitionSystem>(
     let mut boundary_events = Vec::new();
     let mut truncated = false;
     let mut transitions_explored = 0usize;
+    let mut por_pruned_transitions = 0usize;
 
     let init = match system.initial() {
         Ok(s) => s,
@@ -77,10 +91,13 @@ pub fn explore_system<S: TransitionSystem>(
             return ExploreOutcome {
                 graph,
                 transitions_explored,
+                por_pruned_transitions,
+                frontier_states: Vec::new(),
                 boundary_events,
                 unsupported,
                 invalid,
                 truncated,
+                truncation_reason: None,
                 init_error: Some(err),
             };
         }
@@ -131,7 +148,9 @@ pub fn explore_system<S: TransitionSystem>(
                     }
                 }
                 let selected_indices: Vec<usize> = if opts.enable_por {
-                    select_por_steps(system, &enabled.steps, &opts.por_visibility, &graph.index)
+                    let sel = select_por_steps(system, &enabled.steps, &opts.por_visibility, &graph.index);
+                    por_pruned_transitions += enabled.steps.len().saturating_sub(sel.len());
+                    sel
                 } else {
                     (0..enabled.steps.len()).collect()
                 };
@@ -179,13 +198,30 @@ pub fn explore_system<S: TransitionSystem>(
         }
     }
 
+    let frontier_states = graph.frontier_states();
+    if !frontier_states.is_empty() && !truncated {
+        // Any remaining unprocessed / boundary state implies incomplete exploration.
+        truncated = true;
+    }
+    let truncation_reason = if truncated || !boundary_events.is_empty() {
+        boundary_events
+            .first()
+            .map(|b| b.detail.clone())
+            .or_else(|| Some("unexpanded frontier states remain".to_string()))
+    } else {
+        None
+    };
+
     ExploreOutcome {
         graph,
         transitions_explored,
+        por_pruned_transitions,
+        frontier_states,
         boundary_events,
         unsupported,
         invalid,
         truncated,
+        truncation_reason,
         init_error: None,
     }
 }
