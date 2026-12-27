@@ -13,9 +13,10 @@ use concir_core::verdict::{ApproximationKind, DegradationReport, Diagnostic};
 use serde::{Deserialize, Serialize};
 use unipn::{
     ArcDir as UnipnArcDir, CapacityPolicy, ClockPolicy, ColorSort, DataStoreSpec, DataVal,
-    ExternalCodec, IdMap, Interval, LolaCodec, OrisCodec, PlaceId, PlaceRoleTag, PnmlCodec,
-    ProfileFlag, RomeoCodec, TapaalCodec, TinaCodec, TimingSpec, TransitionDataSpec, TransitionId,
-    UniversalBuilder, UniversalModel, UniversalPlace, UniversalTransition, UpperBound,
+    ExternalCodec, IdMap, Interval, JsonCodec, LolaCodec, OrisCodec, PlaceId, PlaceRoleTag,
+    PnmlCodec, ProfileFlag, RomeoCodec, TapaalCodec, TinaCodec, TimingSpec, TransitionDataSpec,
+    TransitionId, UniversalBuilder, UniversalModel, UniversalPlace, UniversalTransition,
+    UpperBound,
 };
 
 use crate::explore::initial_state;
@@ -25,6 +26,7 @@ use crate::model::{ArcDir, PlaceRole, PnModule, Profile};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalFormat {
+    UnipnJson,
     Pnml,
     Tina,
     Lola,
@@ -36,6 +38,7 @@ pub enum ExternalFormat {
 impl ExternalFormat {
     /// All supported external formats in canonical order.
     pub const ALL: &'static [ExternalFormat] = &[
+        Self::UnipnJson,
         Self::Pnml,
         Self::Tina,
         Self::Lola,
@@ -47,6 +50,7 @@ impl ExternalFormat {
     /// Parse a lowercase format identifier.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
+            "unipn-json" => Some(Self::UnipnJson),
             "pnml" => Some(Self::Pnml),
             "tina" => Some(Self::Tina),
             "lola" => Some(Self::Lola),
@@ -60,6 +64,7 @@ impl ExternalFormat {
     /// Canonical lowercase identifier for this format.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::UnipnJson => "unipn-json",
             Self::Pnml => "pnml",
             Self::Tina => "tina",
             Self::Lola => "lola",
@@ -653,6 +658,7 @@ pub fn import_external(
 
 fn codec_for(format: ExternalFormat) -> Box<dyn ExternalCodec> {
     match format {
+        ExternalFormat::UnipnJson => Box::new(JsonCodec),
         ExternalFormat::Pnml => Box::new(PnmlCodec),
         ExternalFormat::Tina => Box::new(TinaCodec),
         ExternalFormat::Lola => Box::new(LolaCodec),

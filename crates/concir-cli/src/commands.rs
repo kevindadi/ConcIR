@@ -105,7 +105,7 @@ fn cmd_check(args: &[String]) -> u8 {
 fn cmd_export_pn(args: &[String]) -> u8 {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: concir export-pn <file.cir> [--format json|dot|pnml|tina|lola|romeo|tapaal|oris] [--profile pt|full] [--target req|design] [--with-meta]"
+            "usage: concir export-pn <file.cir> [--format json|unipn-json|dot|pnml|tina|lola|romeo|tapaal|oris] [--profile pt|full] [--target req|design] [--with-meta]"
         );
         return 2;
     };
@@ -158,7 +158,7 @@ fn cmd_export_pn(args: &[String]) -> u8 {
         other => {
             let Some(ext_fmt) = ExternalFormat::parse(other) else {
                 eprintln!(
-                    "unsupported format '{other}' (expected json|dot|pnml|tina|lola|romeo|tapaal|oris)"
+                    "unsupported format '{other}' (expected json|unipn-json|dot|pnml|tina|lola|romeo|tapaal|oris)"
                 );
                 return 2;
             };
@@ -221,9 +221,14 @@ fn cmd_verify_domain(args: &[String]) -> u8 {
 
 fn cmd_verify_design(args: &[String]) -> u8 {
     let Some(path) = args.first() else {
-        eprintln!("usage: concir verify-design <file.cir> [--solver auto|z3|cvc5]");
+        eprintln!("usage: concir verify-design <file.cir> [--solver auto|z3|cvc5] [--format json|sarif]");
         return 2;
     };
+    let format = flag_value(args, "--format").unwrap_or("json");
+    if !matches!(format, "json" | "sarif") {
+        eprintln!("unsupported format '{format}' (expected json|sarif)");
+        return 2;
+    }
     let Ok(unit) = load_unit(path) else { return 2 };
     let Some(design) = unit.designs.first() else {
         eprintln!("no design block found");
@@ -257,12 +262,16 @@ fn cmd_verify_design(args: &[String]) -> u8 {
     }
     merge_verdict(&mut overall, &domain.overall);
 
-    let bundle = serde_json::json!({
-        "overall": overall,
-        "protocol": protocol,
-        "refinement": refinement,
-        "domain_smt": domain,
-    });
+    let bundle = if format == "sarif" {
+        crate::sarif::from_verify_design(&overall, &protocol, refinement.as_ref(), &domain, path)
+    } else {
+        serde_json::json!({
+            "overall": overall,
+            "protocol": protocol,
+            "refinement": refinement,
+            "domain_smt": domain,
+        })
+    };
     println!("{}", serde_json::to_string_pretty(&bundle).unwrap_or_default());
     verdict_exit(&overall)
 }

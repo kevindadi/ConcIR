@@ -220,6 +220,15 @@ fn all_six_external_formats_export_and_import_with_degradations() {
         let exported = export_external(&net, *fmt).unwrap();
         assert!(!exported.content.is_empty());
         match fmt {
+            ExternalFormat::UnipnJson => {
+                assert!(exported.content.contains("\"schema\": \"unipn-model/1\""));
+                assert_eq!(
+                    exported.degradations.overall_approx(),
+                    ApproximationKind::Exact,
+                    "expected exact export for {fmt:?}, got {:?}",
+                    exported.degradations
+                );
+            }
             ExternalFormat::Tina | ExternalFormat::Romeo | ExternalFormat::Oris => {
                 assert_eq!(
                     exported.degradations.overall_approx(),

@@ -256,5 +256,60 @@ fn cli_v2_end_to_end_commands() {
     assert!(apn_json["timed"].is_object());
     assert!(apn_json["backend"].is_object());
 
+    // 16. export-pn --format unipn-json emits unipn-model/1 envelope
+    let out = Command::new(bin_path())
+        .args(["export-pn", &at, "--format", "unipn-json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let model_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(model_json["schema"], "unipn-model/1");
+    assert!(model_json["model"]["net"].is_object());
+
+    // 17. --format sarif produces valid SARIF 2.1.0 across verification commands
+    let out = Command::new(bin_path())
+        .args(["verify-design", &at, "--solver", "z3", "--format", "sarif"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let vd_sarif: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(vd_sarif["version"], "2.1.0");
+    assert_eq!(vd_sarif["runs"][0]["tool"]["driver"]["name"], "concir");
+
+    let out = Command::new(bin_path())
+        .args(["analyze-crate", o3_dir.to_str().unwrap(), "--format", "sarif"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    let o3_sarif: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(o3_sarif["version"], "2.1.0");
+    assert!(o3_sarif["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["level"] == "error"));
+
+    let out = Command::new(bin_path())
+        .args(["analyze-crate", unsafe_dir.to_str().unwrap(), "--format", "sarif"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    let unk_sarif: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(unk_sarif["version"], "2.1.0");
+    assert!(unk_sarif["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["level"] == "warning" && r["properties"]["soundness_boundary"].is_object()));
+
+    let out = Command::new(bin_path())
+        .args(["analyze-pn", &at, "--mode", "all", "--format", "sarif"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    let apn_sarif: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(apn_sarif["version"], "2.1.0");
+    assert!(apn_sarif["runs"][0]["properties"]["degradations"].is_object());
+
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -13,10 +13,10 @@
 //! | Surface & IR | `fmt` | Canonical 4-space idempotent `.cir` formatter |
 //! | Surface & IR | `check` | Static dialect verification (`U`/`R`/`C`/`S`/`CS`) |
 //! | Surface & IR | `lower` | Emit lowered `concir-ir/2` JSON (`pn_req`, `pn_design`, `cs`) |
-//! | Surface & IR | `export-pn` | Export `unipn-ir/1` as JSON, DOT, PNML, Tina, LoLA, Romeo, TAPAAL, or ORIS |
-//! | Verification | `analyze-pn` | Run UniPN P/T-semiflow invariants, DBM state-class analysis, and LPN backend |
+//! | Surface & IR | `export-pn` | Export `unipn-ir/1` as JSON, `unipn-json` (`unipn-model/1`), DOT, PNML, Tina, LoLA, Romeo, TAPAAL, or ORIS |
+//! | Verification | `analyze-pn` | Run UniPN P/T-semiflow invariants, DBM state-class analysis, and LPN backend (json/sarif) |
 //! | Verification | `verify-req` | Verify requirement net `N_req` and deadlock freedom |
-//! | Verification | `verify-design` | Verify `N_design`, `N_req <= N_design` refinement, and design SMT |
+//! | Verification | `verify-design` | Verify `N_design`, `N_req <= N_design` refinement, and design SMT (json/sarif) |
 //! | Verification | `verify-domain` | Run SMT domain invariants across `InitState` and critical sections |
 //! | Repair | `repair-auto` | Run Loop 0 deterministic ABBA lock-order repair |
 //! | Repair | `advise` | Compress failure JSON into `concir-repair-advice/2` (JSON/Markdown) |
@@ -30,7 +30,7 @@
 //!
 //! # Wire Schemas
 //!
-//! `unipn-ir/1`, `concir-ir/2`, `concir-bench/1`, `concir-repair-advice/2`, `concir-patch/1`,
+//! `unipn-ir/1`, `unipn-model/1`, `sarif/2.1.0`, `concir-ir/2`, `concir-bench/1`, `concir-repair-advice/2`, `concir-patch/1`,
 //! `concir-provenance/2`, and `concir-mcp-manifest/2`.
 //!
 //! # Exit Codes
@@ -43,6 +43,7 @@
 mod bench;
 mod code_commands;
 mod commands;
+mod sarif;
 
 use std::env;
 use std::process::ExitCode;
@@ -64,18 +65,18 @@ fn print_usage() {
            fmt <file.cir>\n\
            check <file.cir>\n\
            lower <file.cir> [--target req|design|all]\n\
-           export-pn <file.cir> [--format json|dot|pnml|tina|lola|romeo|tapaal|oris] [--profile pt|full] [--target req|design] [--with-meta]\n\
-           analyze-pn <file.cir> [--target req|design] [--mode invariants|timed|backend|all]\n\
+           export-pn <file.cir> [--format json|unipn-json|dot|pnml|tina|lola|romeo|tapaal|oris] [--profile pt|full] [--target req|design] [--with-meta]\n\
+           analyze-pn <file.cir> [--target req|design] [--mode invariants|timed|backend|all] [--format json|sarif]\n\
            verify-req <file.cir>\n\
-           verify-design <file.cir> [--solver auto|z3|cvc5]\n\
+           verify-design <file.cir> [--solver auto|z3|cvc5] [--format json|sarif]\n\
            verify-domain <file.cir> [--solver auto|z3|cvc5]\n\
            repair-auto <file.cir>\n\
            advise <report.json> --baseline <base.cir> [--format json|markdown]\n\
            validate-patch --baseline <base.cir> --candidate <cand.cir> [--freeze <task>]\n\
            diff-requirements <old.cir> <new.cir>\n\
            codegen <file.cir> --out <dir>\n\
-           analyze-crate <crate_dir> [--contract <verify.cir>] [--require-init] [--solver auto|z3|cvc5]\n\
-           verify-refinement --spec <design.cir> --crate-dir <dir> [--solver auto|z3|cvc5]\n\
+           analyze-crate <crate_dir> [--contract <verify.cir>] [--require-init] [--solver auto|z3|cvc5] [--format json|sarif]\n\
+           verify-refinement --spec <design.cir> --crate-dir <dir> [--solver auto|z3|cvc5] [--format json|sarif]\n\
            bench [--suite req|code|all] [--format json|markdown] [--solver auto|z3|cvc5] [--root <dir>]\n\
            mcp-schema"
     );

@@ -83,9 +83,14 @@ pub fn cmd_advise(args: &[String]) -> u8 {
 
 pub fn cmd_analyze_crate(args: &[String]) -> u8 {
     let Some(crate_dir) = args.first() else {
-        eprintln!("usage: concir analyze-crate <crate_dir> [--contract <verify.cir>] [--require-init] [--solver auto|z3|cvc5]");
+        eprintln!("usage: concir analyze-crate <crate_dir> [--contract <verify.cir>] [--require-init] [--solver auto|z3|cvc5] [--format json|sarif]");
         return 2;
     };
+    let format = flag_value(args, "--format").unwrap_or("json");
+    if !matches!(format, "json" | "sarif") {
+        eprintln!("unsupported format '{format}' (expected json|sarif)");
+        return 2;
+    }
     let contract = match flag_value(args, "--contract") {
         Some(p) => match load_unit(p) {
             Ok(u) => Some(u),
@@ -97,10 +102,15 @@ pub fn cmd_analyze_crate(args: &[String]) -> u8 {
     let solver = parse_solver(args);
     match analyze_rust_crate(Path::new(crate_dir), contract.as_ref(), require_init, solver) {
         Ok(report) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
+            if format == "sarif" {
+                let sarif = crate::sarif::from_code_audit(&report, crate_dir);
+                println!("{}", serde_json::to_string_pretty(&sarif).unwrap_or_default());
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            }
             verdict_exit(&report.overall)
         }
         Err(e) => {
@@ -115,19 +125,29 @@ pub fn cmd_verify_refinement(args: &[String]) -> u8 {
         flag_value(args, "--spec"),
         flag_value(args, "--crate-dir"),
     ) else {
-        eprintln!("usage: concir verify-refinement --spec <design.cir> --crate-dir <dir> [--solver auto|z3|cvc5]");
+        eprintln!("usage: concir verify-refinement --spec <design.cir> --crate-dir <dir> [--solver auto|z3|cvc5] [--format json|sarif]");
         return 2;
     };
+    let format = flag_value(args, "--format").unwrap_or("json");
+    if !matches!(format, "json" | "sarif") {
+        eprintln!("unsupported format '{format}' (expected json|sarif)");
+        return 2;
+    }
     let Ok(unit) = load_unit(spec_path) else {
         return 2;
     };
     let solver = parse_solver(args);
     match verify_code_refinement(&unit, Path::new(crate_dir), solver) {
         Ok(report) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
+            if format == "sarif" {
+                let sarif = crate::sarif::from_code_refinement(&report, spec_path, crate_dir);
+                println!("{}", serde_json::to_string_pretty(&sarif).unwrap_or_default());
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            }
             verdict_exit(&report.overall)
         }
         Err(e) => {
@@ -139,9 +159,14 @@ pub fn cmd_verify_refinement(args: &[String]) -> u8 {
 
 pub fn cmd_analyze_pn(args: &[String]) -> u8 {
     let Some(path) = args.first() else {
-        eprintln!("usage: concir analyze-pn <file.cir> [--target req|design] [--mode invariants|timed|backend|all]");
+        eprintln!("usage: concir analyze-pn <file.cir> [--target req|design] [--mode invariants|timed|backend|all] [--format json|sarif]");
         return 2;
     };
+    let format = flag_value(args, "--format").unwrap_or("json");
+    if !matches!(format, "json" | "sarif") {
+        eprintln!("unsupported format '{format}' (expected json|sarif)");
+        return 2;
+    }
     let Ok(unit) = load_unit(path) else { return 2 };
     let target = flag_value(args, "--target").unwrap_or("design");
     let mode = flag_value(args, "--mode").unwrap_or("all");
@@ -209,13 +234,23 @@ pub fn cmd_analyze_pn(args: &[String]) -> u8 {
         }
     }
 
-    let bundle = serde_json::json!({
-        "target": target,
-        "mode": mode,
-        "invariants": invariants,
-        "timed": timed,
-        "backend": backend,
-    });
+    let bundle = if format == "sarif" {
+        crate::sarif::from_analyze_pn(
+            target,
+            invariants.as_ref(),
+            timed.as_ref(),
+            backend.as_ref(),
+            path,
+        )
+    } else {
+        serde_json::json!({
+            "target": target,
+            "mode": mode,
+            "invariants": invariants,
+            "timed": timed,
+            "backend": backend,
+        })
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&bundle).unwrap_or_default()
@@ -267,6 +302,8 @@ pub fn cmd_mcp_schema() -> u8 {
         },
         "wire_schemas": [
             "unipn-ir/1",
+            "unipn-model/1",
+            "sarif/2.1.0",
             "concir-ir/2",
             "concir-bench/1",
             "concir-repair-advice/2",
@@ -277,18 +314,18 @@ pub fn cmd_mcp_schema() -> u8 {
             { "name": "fmt", "args": ["<file.cir>"], "description": "Format .cir source canonically." },
             { "name": "check", "args": ["<file.cir>"], "description": "Run static dialect verification (C101-C501, R001-R007)." },
             { "name": "lower", "args": ["<file.cir>", "--target req|design|all"], "description": "Emit canonical lowered concir-ir/2 JSON (pn_req, pn_design, cs)." },
-            { "name": "export-pn", "args": ["<file.cir>", "--format json|dot|pnml|tina|lola|romeo|tapaal|oris", "--profile pt|full", "--target req|design", "--with-meta"], "description": "Export unipn-ir/1 Petri net with explicit DegradationReport." },
-            { "name": "analyze-pn", "args": ["<file.cir>", "--target req|design", "--mode invariants|timed|backend|all"], "description": "Run UniPN structural P/T-semiflow invariants, dense-time DBM state-class analysis, and BuiltinLpnBackend checks." },
+            { "name": "export-pn", "args": ["<file.cir>", "--format json|unipn-json|dot|pnml|tina|lola|romeo|tapaal|oris", "--profile pt|full", "--target req|design", "--with-meta"], "description": "Export unipn-ir/1 or unipn-model/1 Petri net with explicit DegradationReport." },
+            { "name": "analyze-pn", "args": ["<file.cir>", "--target req|design", "--mode invariants|timed|backend|all", "--format json|sarif"], "description": "Run UniPN structural P/T-semiflow invariants, dense-time DBM state-class analysis, and BuiltinLpnBackend checks." },
             { "name": "verify-req", "args": ["<file.cir>"], "description": "Verify requirement net N_req and deadlock freedom." },
-            { "name": "verify-design", "args": ["<file.cir>", "--solver auto|z3|cvc5"], "description": "Verify N_design protocol, N_req <= N_design refinement, and design-time SMT." },
+            { "name": "verify-design", "args": ["<file.cir>", "--solver auto|z3|cvc5", "--format json|sarif"], "description": "Verify N_design protocol, N_req <= N_design refinement, and design-time SMT." },
             { "name": "verify-domain", "args": ["<file.cir>", "--solver auto|z3|cvc5"], "description": "Prove domain invariants across InitState and critical-section exits via SMT." },
             { "name": "repair-auto", "args": ["<file.cir>"], "description": "Run Loop 0 deterministic lock-order cycle repair." },
             { "name": "advise", "args": ["<report.json>", "--baseline <base.cir>", "--format json|markdown"], "description": "Compress failure reports into concir-repair-advice/2." },
             { "name": "validate-patch", "args": ["--baseline <base.cir>", "--candidate <cand.cir>", "--freeze <task>"], "description": "Run 4-gate requirement-preservation acceptance funnel." },
             { "name": "diff-requirements", "args": ["<old.cir>", "<new.cir>"], "description": "Classify spec/verify differences as Preserved|Strengthened|Weakened|Dropped." },
             { "name": "codegen", "args": ["<file.cir>", "--out <dir>"], "description": "Emit #![forbid(unsafe_code)] Anchor Safe Rust crate and provenance_map.json." },
-            { "name": "analyze-crate", "args": ["<crate_dir>", "--contract <verify.cir>", "--require-init", "--solver auto|z3|cvc5"], "description": "Track A standalone Rust MIR audit (O1/O3/await/TOCTOU/boundary/SMT)." },
-            { "name": "verify-refinement", "args": ["--spec <design.cir>", "--crate-dir <dir>", "--solver auto|z3|cvc5"], "description": "Track B Stage 4 code-to-design stuttering refinement (O1+O2+O3+SMT)." },
+            { "name": "analyze-crate", "args": ["<crate_dir>", "--contract <verify.cir>", "--require-init", "--solver auto|z3|cvc5", "--format json|sarif"], "description": "Track A standalone Rust MIR audit (O1/O3/await/TOCTOU/boundary/SMT)." },
+            { "name": "verify-refinement", "args": ["--spec <design.cir>", "--crate-dir <dir>", "--solver auto|z3|cvc5", "--format json|sarif"], "description": "Track B Stage 4 code-to-design stuttering refinement (O1+O2+O3+SMT)." },
             { "name": "bench", "args": ["--suite req|code|all", "--format json|markdown", "--solver auto|z3|cvc5", "--root <dir>"], "description": "Run Requirement->Net and Code->Net correspondence benchmark suites." },
             { "name": "mcp-schema", "args": [], "description": "Emit deterministic MCP tool manifest for ConcPlanVerify integration." }
         ]
