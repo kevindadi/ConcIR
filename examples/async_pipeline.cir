@@ -1,0 +1,41 @@
+// Benchmark 8: Async Pipeline (async mutex safe across await + select)
+
+design AsyncPipeline {
+    mutex sync_state {
+        count: 0..=8 = 0
+    }
+    async mutex shared_buf {
+        ready: Bool = false
+    }
+    channel jobs: 0..=10[4]
+
+    async fn flush_remote(job: 0..=10) -> Bool = @hole do_flush("send job over network")
+
+    async task worker {
+        select {
+            recv jobs -> job => {
+                lock shared_buf {
+                    await flush_remote(job)
+                    shared_buf.ready = true
+                }
+            }
+            default => {
+                lock sync_state {
+                    sync_state.count = 0
+                }
+                return
+            }
+        }
+    }
+
+    entry main {
+        let h = spawn worker()
+        join h
+    }
+
+    verify {
+        deadlock_free
+        completes worker
+        bounds count_range on sync_state: 0 <= sync_state.count && sync_state.count <= 8
+    }
+}

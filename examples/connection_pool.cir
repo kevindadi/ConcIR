@@ -1,0 +1,64 @@
+// Benchmark 4: Bounded Database Connection Lease Pool (semaphore + mutex accounting)
+
+spec ConnectionPool {
+    state active: 0..=2 = 0
+    milestone leased, released
+
+    role Client[3] {
+        @req("R1") idle -> holding when active < 2 {
+            active = active + 1
+            emit leased
+        }
+        @req("R2") holding -> done when active >= 1 {
+            active = active - 1
+            emit released
+        }
+    }
+
+    verify {
+        deadlock_free
+        invariant cap_respected: 0 <= active && active <= 2
+        reachable emitted(leased), emitted(released)
+    }
+}
+
+design ConnectionPoolImpl refines ConnectionPool {
+    semaphore permits(2)
+    mutex stats {
+        active: 0..=2 = 0
+        conn_table: opaque("pooled DB socket handles")
+    }
+
+    glue ConnectionPool.active == stats.active
+
+    task client[bound = 3] {
+        acquire permits
+        lock stats {
+            @req("R1")
+            @hole checkout("allocate idle DB connection from pool") {
+                if stats.active < 2 {
+                    stats.active = stats.active + 1
+                }
+            } emit leased
+        }
+        @hole query_db("execute sequential SQL transaction")
+        lock stats {
+            @req("R2")
+            @hole checkin("return DB connection back to pool") {
+                if stats.active > 0 {
+                    stats.active = stats.active - 1
+                }
+            } emit released
+        }
+        release permits
+    }
+
+    entry main {
+        scope { client }
+    }
+
+    verify {
+        completes client
+        bounds pool_bounds on stats: 0 <= stats.active && stats.active <= 2
+    }
+}

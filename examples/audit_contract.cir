@@ -1,0 +1,11 @@
+// Benchmark 7: Track A Standalone Verification Contract (no design block required)
+
+verify PoolCrateContract {
+    deadlock_free
+    @req("R1")
+    bounds lease_cap on pool: 0 <= active && active <= max_cap
+    @req("R2")
+    monotonic total_issued on stats: issued >= pre(issued)
+    invariant no_negative_idle on pool: idle >= 0
+    conserves slot_balance on pool: active + idle == pre(active) + pre(idle)
+}

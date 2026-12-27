@@ -1,0 +1,72 @@
+// Benchmark 5: Bounded Producer-Consumer Task Handoff (bounded channel)
+
+spec TaskHandoff {
+    state produced: 0..=2 = 0
+    state consumed: 0..=2 = 0
+    milestone job_sent, job_done
+
+    role Producer {
+        @req("R1") idle -> done when produced < 2 {
+            produced = produced + 1
+            emit job_sent
+        }
+    }
+
+    role Consumer {
+        @req("R2") idle -> done when consumed < produced {
+            consumed = consumed + 1
+            emit job_done
+        }
+    }
+
+    verify {
+        deadlock_free
+        precedence consume_after_produce: emitted(job_done) after emitted(job_sent)
+        reachable emitted(job_sent), emitted(job_done)
+    }
+}
+
+design TaskHandoffImpl refines TaskHandoff {
+    channel jobs: 0..=10[2]
+    mutex ledger {
+        produced: 0..=2 = 0
+        consumed: 0..=2 = 0
+        audit: opaque("task completion audit records")
+    }
+
+    glue TaskHandoff.produced == ledger.produced
+    glue TaskHandoff.consumed == ledger.consumed
+
+    task producer {
+        lock ledger {
+            @req("R1")
+            @hole mark_sent("record enqueued task") {
+                ledger.produced = ledger.produced + 1
+            } emit job_sent
+        }
+        send jobs(1)
+    }
+
+    task consumer {
+        let job = recv jobs
+        @hole process_job("run job payload sequentially") [reads(job)]
+        lock ledger {
+            @req("R2")
+            @hole mark_done("record processed task") {
+                if ledger.consumed < ledger.produced {
+                    ledger.consumed = ledger.consumed + 1
+                }
+            } emit job_done
+        }
+    }
+
+    entry main {
+        scope { producer, consumer }
+    }
+
+    verify {
+        completes producer, consumer
+        bounds ledger_bounds on ledger: 0 <= ledger.consumed && ledger.consumed <= ledger.produced
+        order handoff_seq: send(jobs) -> recv(jobs)
+    }
+}

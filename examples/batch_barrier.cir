@@ -1,0 +1,73 @@
+// Benchmark 2: Parallel Batch Phase Barrier (mutex + condvar two-phase sync)
+
+spec BatchBarrier {
+    state arrived: 0..=2 = 0
+    state phase: 0..=1 = 0
+    milestone phase1_done, phase2_started
+
+    role Worker[2] {
+        @req("R1") compute -> waiting when arrived == 0 {
+            arrived = arrived + 1
+            emit phase1_done
+        }
+        @req("R1") compute -> waiting when arrived == 1 {
+            arrived = arrived + 1
+            phase = 1
+            emit phase1_done
+        }
+        @req("R2") waiting -> done when phase == 1 {
+            emit phase2_started
+        }
+    }
+
+    verify {
+        deadlock_free
+        precedence p2_after_p1: emitted(phase2_started) after emitted(phase1_done)
+        reachable emitted(phase2_started)
+    }
+}
+
+design BatchBarrierImpl refines BatchBarrier {
+    mutex barrier {
+        arrived: 0..=2 = 0
+        phase: 0..=1 = 0
+        payload: opaque("batch partition buffer")
+    }
+    condvar ready on barrier
+
+    glue BatchBarrier.arrived == barrier.arrived
+    glue BatchBarrier.phase == barrier.phase
+
+    task worker[bound = 2] {
+        @hole compute_phase1("execute stage-1 local batch work")
+        lock barrier {
+            @req("R1")
+            @hole record_arrival("increment arrival counter and flip phase if last") {
+                if barrier.arrived < 2 {
+                    barrier.arrived = barrier.arrived + 1
+                    if barrier.arrived == 2 && barrier.phase < 1 {
+                        barrier.phase = 1
+                    }
+                }
+            } emit phase1_done
+            if barrier.phase == 1 {
+                notify_all ready
+            } else {
+                wait ready while barrier.phase == 0
+            }
+            @req("R2")
+            emit phase2_started
+        }
+        @hole compute_phase2("execute stage-2 local batch work")
+    }
+
+    entry main {
+        scope { worker }
+    }
+
+    verify {
+        completes worker
+        bounds arrival_cap on barrier: 0 <= barrier.arrived && barrier.arrived <= 2
+        monotonic phase_mono on barrier: barrier.phase >= pre(barrier.phase)
+    }
+}

@@ -1,0 +1,52 @@
+// Benchmark 6: Concurrent Visit Counter (atomic + synchronized total consistency)
+
+spec VisitCounter {
+    state count: 0..=4 = 0
+    milestone visit_recorded
+
+    role Visitor[2] {
+        @req("R1") idle -> done when count < 4 {
+            count = count + 1
+            emit visit_recorded
+        }
+    }
+
+    verify {
+        deadlock_free
+        invariant exact_bound: 0 <= count && count <= 4
+        reachable emitted(visit_recorded)
+    }
+}
+
+design VisitCounterImpl refines VisitCounter {
+    atomic fast_hits: 0..=4 = 0
+    mutex total {
+        count: 0..=4 = 0
+        breakdown: opaque("per-route telemetry map")
+    }
+
+    glue VisitCounter.count == total.count
+
+    task visitor[bound = 2] {
+        let cur = fast_hits.load(Acquire)
+        let prev = fast_hits.cas(cur, cur + 1, AcqRel)
+        lock total {
+            @req("R1")
+            @hole commit_hit("merge visit into durable counter") {
+                if total.count < 4 {
+                    total.count = total.count + 1
+                }
+            } emit visit_recorded
+        }
+    }
+
+    entry main {
+        scope { visitor }
+    }
+
+    verify {
+        completes visitor
+        monotonic total_monotonic on total: total.count >= pre(total.count)
+        bounds total_cap on total: 0 <= total.count && total.count <= 4
+    }
+}

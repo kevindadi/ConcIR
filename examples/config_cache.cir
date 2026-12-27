@@ -1,0 +1,62 @@
+// Benchmark 3: Shared Config Cache (RwLock concurrent readers + atomic reload)
+
+spec ConfigCache {
+    state version: 0..=2 = 0
+    milestone config_reloaded, config_read
+
+    role Writer {
+        @req("R1") idle -> done when version < 2 {
+            version = version + 1
+            emit config_reloaded
+        }
+    }
+
+    role Reader[2] {
+        @req("R2") idle -> done when version >= 0 {
+            emit config_read
+        }
+    }
+
+    verify {
+        deadlock_free
+        invariant bounded_ver: 0 <= version && version <= 2
+        reachable emitted(config_reloaded), emitted(config_read)
+    }
+}
+
+design ConfigCacheImpl refines ConfigCache {
+    rwlock cache {
+        version: 0..=2 = 0
+        snapshot: opaque("parsed configuration map")
+    }
+
+    glue ConfigCache.version == cache.version
+
+    task writer {
+        write cache {
+            @req("R1")
+            @hole reload_cfg("parse new config and bump version atomically") {
+                if cache.version < 2 {
+                    cache.version = cache.version + 1
+                }
+            } emit config_reloaded
+        }
+    }
+
+    task reader[bound = 2] {
+        read cache {
+            @req("R2")
+            @hole read_cfg("serve immutable config snapshot") [reads(cache.version)] emit config_read
+        }
+    }
+
+    entry main {
+        scope { writer, reader }
+    }
+
+    verify {
+        completes writer, reader
+        monotonic version_monotonic on cache: cache.version >= pre(cache.version)
+        bounds version_bounds on cache: 0 <= cache.version && cache.version <= 2
+    }
+}
