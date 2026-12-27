@@ -202,12 +202,12 @@ fn cli_v2_end_to_end_commands() {
         .unwrap();
     assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stdout));
 
-    // 13. mcp-schema -> 0 with 16 tools
+    // 13. mcp-schema -> 0 with 17 tools
     let out = Command::new(bin_path()).args(["mcp-schema"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let mcp: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(mcp["schema"], "concir-mcp-manifest/2");
-    assert_eq!(mcp["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(mcp["tools"].as_array().unwrap().len(), 17);
 
     // 14. export-pn across external UniPN codecs + metadata + invalid format error
     for fmt in ["tina", "romeo", "tapaal", "oris"] {

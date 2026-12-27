@@ -35,6 +35,7 @@ pub fn dispatch(cmd: &str, args: &[String]) -> u8 {
         "codegen" => cmd_codegen(args),
         "analyze-crate" => crate::code_commands::cmd_analyze_crate(args),
         "verify-refinement" => crate::code_commands::cmd_verify_refinement(args),
+        "bench" => crate::code_commands::cmd_bench(args),
         "mcp-schema" => crate::code_commands::cmd_mcp_schema(),
         other => {
             eprintln!("unknown command '{other}' (run with --help)");

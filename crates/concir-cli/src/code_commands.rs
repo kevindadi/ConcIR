@@ -223,6 +223,38 @@ pub fn cmd_analyze_pn(args: &[String]) -> u8 {
     code
 }
 
+pub fn cmd_bench(args: &[String]) -> u8 {
+    let suite_raw = flag_value(args, "--suite").unwrap_or("all");
+    let Some(suite) = crate::bench::BenchSuite::parse(suite_raw) else {
+        eprintln!("unsupported suite '{suite_raw}' (expected req|code|all)");
+        return 2;
+    };
+    let format = flag_value(args, "--format").unwrap_or("json");
+    if !matches!(format, "json" | "markdown") {
+        eprintln!("unsupported format '{format}' (expected json|markdown)");
+        return 2;
+    }
+    let solver = parse_solver(args);
+    let root = flag_value(args, "--root").map(Path::new);
+    match crate::bench::run_bench_suite(suite, solver, root) {
+        Ok(report) => {
+            if format == "markdown" {
+                print!("{}", crate::bench::render_markdown(&report));
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            }
+            if report.all_matched { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("bench error: {e}");
+            2
+        }
+    }
+}
+
 pub fn cmd_mcp_schema() -> u8 {
     let manifest = serde_json::json!({
         "schema": "concir-mcp-manifest/2",
@@ -236,6 +268,7 @@ pub fn cmd_mcp_schema() -> u8 {
         "wire_schemas": [
             "unipn-ir/1",
             "concir-ir/2",
+            "concir-bench/1",
             "concir-repair-advice/2",
             "concir-patch/1",
             "concir-provenance/2"
@@ -256,6 +289,7 @@ pub fn cmd_mcp_schema() -> u8 {
             { "name": "codegen", "args": ["<file.cir>", "--out <dir>"], "description": "Emit #![forbid(unsafe_code)] Anchor Safe Rust crate and provenance_map.json." },
             { "name": "analyze-crate", "args": ["<crate_dir>", "--contract <verify.cir>", "--require-init", "--solver auto|z3|cvc5"], "description": "Track A standalone Rust MIR audit (O1/O3/await/TOCTOU/boundary/SMT)." },
             { "name": "verify-refinement", "args": ["--spec <design.cir>", "--crate-dir <dir>", "--solver auto|z3|cvc5"], "description": "Track B Stage 4 code-to-design stuttering refinement (O1+O2+O3+SMT)." },
+            { "name": "bench", "args": ["--suite req|code|all", "--format json|markdown", "--solver auto|z3|cvc5", "--root <dir>"], "description": "Run Requirement->Net and Code->Net correspondence benchmark suites." },
             { "name": "mcp-schema", "args": [], "description": "Emit deterministic MCP tool manifest for ConcPlanVerify integration." }
         ]
     });

@@ -1,0 +1,28 @@
+// Negative Req->Net Benchmark 3: broken state gluing invariant
+
+spec GluedCounter {
+    state x: 0..=2 = 0
+    milestone tick
+
+    role R {
+        a -> b when x == 0 {
+            x = 1
+            emit tick
+        }
+    }
+}
+
+design BadGlue refines GluedCounter {
+    mutex mtx {
+        v: 0..=2 = 0
+    }
+
+    glue GluedCounter.x == mtx.v
+
+    task t {
+        lock mtx {
+            mtx.v = 2
+            emit tick
+        }
+    }
+}

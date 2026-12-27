@@ -1,0 +1,4 @@
+[package]
+name = "defect_lock_across_await"
+version = "0.1.0"
+edition = "2024"

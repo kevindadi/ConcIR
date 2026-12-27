@@ -1,0 +1,29 @@
+// Negative Req->Net Benchmark 2: unexpected milestone ordering
+
+spec TwoStep {
+    state x: 0..=1 = 0
+    milestone m1, m2
+
+    role R {
+        a -> b when x == 0 {
+            x = 1
+            emit m1
+        }
+        b -> c when x == 1 {
+            emit m2
+        }
+    }
+}
+
+design BadOrder refines TwoStep {
+    mutex mtx {
+        x: 0..=1 = 0
+    }
+
+    task t {
+        lock mtx {
+            emit m2
+            emit m1
+        }
+    }
+}

@@ -1,0 +1,84 @@
+// Negative Req->Net Benchmark 1: ABBA lock-order deadlock (fixed by Loop 0)
+
+spec AccountTransfer {
+    state a: 0..=10 = 5
+    state b: 0..=10 = 5
+    milestone transfer_ab, transfer_ba
+
+    role WorkerAB[2] {
+        @req("R1") idle -> done when a >= 1 && b <= 9 {
+            a = a - 1
+            b = b + 1
+            emit transfer_ab
+        }
+    }
+
+    role WorkerBA[2] {
+        @req("R2") idle -> done when b >= 1 && a <= 9 {
+            b = b - 1
+            a = a + 1
+            emit transfer_ba
+        }
+    }
+
+    verify {
+        deadlock_free
+        invariant total_sum: a + b == 10
+        reachable emitted(transfer_ab), emitted(transfer_ba)
+    }
+}
+
+design AccountTransferImpl refines AccountTransfer {
+    mutex acct_a {
+        balance: 0..=10 = 5
+        ledger: opaque("append-only audit log for account A")
+    }
+    mutex acct_b {
+        balance: 0..=10 = 5
+        ledger: opaque("append-only audit log for account B")
+    }
+
+    glue AccountTransfer.a == acct_a.balance
+    glue AccountTransfer.b == acct_b.balance
+
+    task worker_ab[bound = 2] {
+        lock acct_a {
+            lock acct_b {
+                if acct_a.balance >= 1 && acct_b.balance <= 9 {
+                    @req("R1")
+                    @hole apply_ab("debit A and credit B atomically") {
+                        acct_a.balance = acct_a.balance - 1
+                        acct_b.balance = acct_b.balance + 1
+                    } emit transfer_ab
+                }
+            }
+        }
+    }
+
+    task worker_ba[bound = 2] {
+        lock acct_b {
+            lock acct_a {
+                if acct_b.balance >= 1 && acct_a.balance <= 9 {
+                    @req("R2")
+                    @hole apply_ba("debit B and credit A atomically") {
+                        acct_b.balance = acct_b.balance - 1
+                        acct_a.balance = acct_a.balance + 1
+                    } emit transfer_ba
+                }
+            }
+        }
+    }
+
+    entry main {
+        scope { worker_ab, worker_ba }
+    }
+
+    verify {
+        deadlock_free
+        completes worker_ab, worker_ba
+        @req("R1")
+        conserves balance_conservation on (acct_a, acct_b): acct_a.balance + acct_b.balance == pre(acct_a.balance) + pre(acct_b.balance)
+        bounds non_negative_a on acct_a: 0 <= acct_a.balance && acct_a.balance <= 10
+        bounds non_negative_b on acct_b: 0 <= acct_b.balance && acct_b.balance <= 10
+    }
+}

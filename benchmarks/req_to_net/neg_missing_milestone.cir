@@ -1,0 +1,22 @@
+// Negative Req->Net Benchmark 4: missing milestone capability (vacuous pruning)
+
+spec TwoStep {
+    state x: 0..=1 = 0
+    milestone m1, m2
+
+    role R {
+        a -> b when x == 0 {
+            x = 1
+            emit m1
+        }
+        b -> c when x == 1 {
+            emit m2
+        }
+    }
+}
+
+design EmptyImpl refines TwoStep {
+    task t {
+        return
+    }
+}

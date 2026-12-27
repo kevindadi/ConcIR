@@ -1,0 +1,4 @@
+verify VaultContract {
+    conserves sum_ok on (vault): vault.a + vault.b == pre(vault.a) + pre(vault.b)
+    bounds non_neg on vault: vault.a >= 0
+}
