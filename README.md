@@ -4,6 +4,7 @@ Clean-slate **MLIR-style multi-dialect concurrency IR**, `unipn-ir/1` Petri-net 
 
 - Architecture & refactoring plan: [doc/v2-refactor-plan.md](file:///E:/local-repos/ConcIR/doc/v2-refactor-plan.md)
 - Complete user guide: [doc/v2-guide.md](file:///E:/local-repos/ConcIR/doc/v2-guide.md)
+- Grand Petri-net unification & UniPN design: [doc/unipn-unification.md](file:///E:/local-repos/ConcIR/doc/unipn-unification.md)
 - Examples: [examples/](file:///E:/local-repos/ConcIR/examples)
 
 ## Workspace Topology (10 Crates)
@@ -40,6 +41,13 @@ flowchart LR
 ```
 
 ## Quick Start (`concir`)
+
+The core Petri-net library `UniPN` is vendored as a git submodule at `third_party/UniPN`.
+Initialize it after cloning (do **not** pass `--recursive`):
+
+```bash
+git submodule update --init
+```
 
 ```bash
 # Build, lint, and test the entire workspace
