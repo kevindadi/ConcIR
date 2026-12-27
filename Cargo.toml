@@ -3,6 +3,8 @@ members = [
     "crates/concir-core",
     "crates/concir-dialects",
     "crates/concir-dsl",
+    "crates/concir-pn",
+    "crates/concir-passes",
 ]
 resolver = "2"
 
@@ -16,5 +18,8 @@ unused_imports = "deny"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+unipn = { git = "https://github.com/kevindadi/UniPN", rev = "c73da6e7c54dff932627584cea8d476aa7247b4d", default-features = false }
 concir-core = { path = "crates/concir-core" }
 concir-dialects = { path = "crates/concir-dialects" }
+concir-dsl = { path = "crates/concir-dsl" }
+concir-pn = { path = "crates/concir-pn" }
