@@ -105,6 +105,20 @@ pub fn analyze_structural_invariants(net: &PnModule, max_rows: usize) -> Structu
     let mut degradations = DegradationReport::empty();
     merge_unipn_degradations(&mut degradations, &model.degradations, Location::Unknown);
 
+    if model.profiles.contains(ProfileFlag::Parametric) {
+        boundary.push_reason(
+            "uninstantiated_parameters",
+            "model contains uninstantiated symbolic parameters",
+            Location::Unknown,
+        );
+        degradations.push(
+            "analyze_structural_invariants",
+            ApproximationKind::Incomplete,
+            "symbolic parameters prevent exact initial marking evaluation",
+            Location::Unknown,
+        );
+    }
+
     if model.profiles.contains(ProfileFlag::Data)
         || model.profiles.contains(ProfileFlag::Color)
         || model.profiles.contains(ProfileFlag::Time)
@@ -246,13 +260,41 @@ pub fn analyze_timed_state_classes(net: &PnModule, max_states: usize) -> TimedAn
     let mut degradations = DegradationReport::empty();
     merge_unipn_degradations(&mut degradations, &tpn_deg, Location::Unknown);
 
+    let Some(initial_marking) = timed_model.initial_count_marking() else {
+        boundary.push_reason(
+            "uninstantiated_parameters",
+            "timed model contains symbolic initial marking",
+            Location::Unknown,
+        );
+        degradations.push(
+            "analyze_timed_state_classes",
+            ApproximationKind::Incomplete,
+            "symbolic initial marking cannot enter dense-time DBM state-class graph",
+            Location::Unknown,
+        );
+        let verdict = Verdict::unknown(
+            boundary.clone(),
+            "symbolic initial marking prevented dense-time analysis",
+        );
+        return TimedAnalysisReport {
+            verdict,
+            complete: false,
+            state_classes: 0,
+            distinct_markings: 0,
+            deadlock_classes: 0,
+            witness: Vec::new(),
+            boundary,
+            degradations,
+        };
+    };
+
     let config = AnalysisConfig {
         strategy: SearchStrategy::Bfs,
         max_states,
     };
     let scg = match state_class_graph(
         &timed_model.net,
-        timed_model.initial,
+        initial_marking,
         TpnSemantics::default(),
         &config,
     ) {

@@ -221,7 +221,7 @@ fn all_six_external_formats_export_and_import_with_degradations() {
         assert!(!exported.content.is_empty());
         match fmt {
             ExternalFormat::UnipnJson => {
-                assert!(exported.content.contains("\"schema\": \"unipn-model/1\""));
+                assert!(exported.content.contains("\"schema\": \"unipn-model/2\""));
                 assert_eq!(
                     exported.degradations.overall_approx(),
                     ApproximationKind::Exact,

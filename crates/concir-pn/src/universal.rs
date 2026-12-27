@@ -741,6 +741,7 @@ fn value_to_data_val(value: &Value) -> DataVal {
                 .collect(),
         ),
         Value::Array(items) => DataVal::Array(items.iter().map(value_to_data_val).collect()),
-        Value::Unit | Value::Opaque => DataVal::Unknown,
+        Value::Unit => DataVal::Unit,
+        Value::Opaque => DataVal::Unknown,
     }
 }

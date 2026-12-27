@@ -302,7 +302,7 @@ pub fn cmd_mcp_schema() -> u8 {
         },
         "wire_schemas": [
             "unipn-ir/1",
-            "unipn-model/1",
+            "unipn-model/2",
             "sarif/2.1.0",
             "concir-ir/2",
             "concir-bench/1",
@@ -314,7 +314,7 @@ pub fn cmd_mcp_schema() -> u8 {
             { "name": "fmt", "args": ["<file.cir>"], "description": "Format .cir source canonically." },
             { "name": "check", "args": ["<file.cir>"], "description": "Run static dialect verification (C101-C501, R001-R007)." },
             { "name": "lower", "args": ["<file.cir>", "--target req|design|all"], "description": "Emit canonical lowered concir-ir/2 JSON (pn_req, pn_design, cs)." },
-            { "name": "export-pn", "args": ["<file.cir>", "--format json|unipn-json|dot|pnml|tina|lola|romeo|tapaal|oris", "--profile pt|full", "--target req|design", "--with-meta"], "description": "Export unipn-ir/1 or unipn-model/1 Petri net with explicit DegradationReport." },
+            { "name": "export-pn", "args": ["<file.cir>", "--format json|unipn-json|dot|pnml|tina|lola|romeo|tapaal|oris", "--profile pt|full", "--target req|design", "--with-meta"], "description": "Export unipn-ir/1 or unipn-model/2 Petri net with explicit DegradationReport." },
             { "name": "analyze-pn", "args": ["<file.cir>", "--target req|design", "--mode invariants|timed|backend|all", "--format json|sarif"], "description": "Run UniPN structural P/T-semiflow invariants, dense-time DBM state-class analysis, and BuiltinLpnBackend checks." },
             { "name": "verify-req", "args": ["<file.cir>"], "description": "Verify requirement net N_req and deadlock freedom." },
             { "name": "verify-design", "args": ["<file.cir>", "--solver auto|z3|cvc5", "--format json|sarif"], "description": "Verify N_design protocol, N_req <= N_design refinement, and design-time SMT." },
