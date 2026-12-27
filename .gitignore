@@ -6,12 +6,6 @@ Cargo.lock
 .agents
 
 .DS_Store
-# Insta pending snapshots are transient; committed goldens in
-# tests/snapshots/*.snap are tracked.
-*.snap.new
-*.pending-snap
-
-# Python bytecode / caches (scripts and anywhere else)
 __pycache__/
 *.py[cod]
 

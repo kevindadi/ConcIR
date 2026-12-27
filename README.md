@@ -1,82 +1,68 @@
-# ConcIR (`concir-backend`)
+# ConcIR (`concir`)
 
-Formal concurrency intermediate representation (`SCIR` / `CIR`), `ReqIR` requirement nets, `UniPN`-backed verification, Safe Rust `Anchor` code generation, and stuttering refinement engine. Organized as a 7-crate acyclic Rust workspace exposing the unified `concir-backend` CLI.
+Clean-slate **MLIR-style multi-dialect concurrency IR**, `unipn-ir/1` Petri-net interchange, Z3/cvc5 domain SMT proving, `#![forbid(unsafe_code)]` Anchor Safe Rust codegen, compiler-backed Rust MIR extraction (`rustc --emit=mir`), and LLM-interactive hybrid repair with a 4-gate requirement-preservation funnel.
 
-## Workspace Topology
+- Architecture & refactoring plan: [doc/v2-refactor-plan.md](file:///E:/local-repos/ConcIR/doc/v2-refactor-plan.md)
+- Complete user guide: [doc/v2-guide.md](file:///E:/local-repos/ConcIR/doc/v2-guide.md)
+- Examples: [examples/](file:///E:/local-repos/ConcIR/examples)
+
+## Workspace Topology (10 Crates)
 
 ```mermaid
 flowchart LR
-    UNIPN["UniPN (hln, por, temporal, obligations, refinement)"]
-    IR["concir-ir (AST, SCIR, ReqIR, Contract, MemoryOrdering)"]
-    SEM["concir-sem (SemProgram + Static Checks)"]
-    CG["concir-codegen (Safe Anchor and Mechanical Rust)"]
-    ENG["concir-engine (HlnNet Compiler + Ample-Set POR)"]
-    VER["concir-verify (CTL/LTL, Causal Trace, Design/MIR Refinement, O3)"]
-    REP["concir-repair (Deterministic Lock-Order Repair)"]
-    CLI["concir-cli (concir-backend binary)"]
+    UNIPN["unipn (unipn-ir / POR / Temporal / Refinement)"]
+    CORE["concir-core (Arena / CoreExpr / FusedLoc / Interfaces / Verdict)"]
+    DIAL["concir-dialects (req / conc / scf / cf / cs / spec / diff)"]
+    DSL["concir-dsl (.cir Parser / Formatter / JSON-AST)"]
+    PN["concir-pn (unipn-ir/1 / PNML / DOT / Refinement)"]
+    PASS["concir-passes (lower_req / lower_conc / extract_design_cs)"]
+    SMT["concir-smt (SMT-LIB2 / Z3 / cvc5)"]
+    CG["concir-codegen (Anchor Safe Rust + ProvenanceMap)"]
+    MIR["concir-mir (rustc --emit=mir -> pn + cs + MirFacts)"]
+    REP["concir-repair (PatchIR / RepairAdvice / 4-Gate Funnel)"]
+    CLI["concir-cli (concir binary + MCP Manifest)"]
 
-    IR --> SEM
-    SEM --> CG
-    SEM --> ENG
-    UNIPN --> ENG
-    CG --> VER
-    ENG --> VER
-    VER --> REP
+    CORE --> DIAL
+    DIAL --> DSL
+    DIAL --> PASS
+    PASS --> PN
+    UNIPN --> PN
+    PASS --> SMT
+    PASS --> CG
+    DIAL --> MIR
+    PN --> MIR
+    DSL --> REP
+    PN --> REP
+    SMT --> REP
+    MIR --> REP
     REP --> CLI
+    CG --> CLI
 ```
 
-## Verification & Codegen Flow
-
-```mermaid
-flowchart TD
-    S0["Stage 0: validate-contract, explain-contract, check-req (witness_animations)"]
-    S1["Stage 1-2: SCIR lower (TraceMap) -> check / support / summarize"]
-    S2["Model Check: explore (UniPN POR, CTL/LTL, WeakOrderingHazard, causal_trace)"]
-    S2B["verify-design: N_req extension refinement + StateGluingRule"]
-    REP["repair: deterministic lock-order cycle elimination"]
-    CG["Stage 3: codegen --mode anchor (Safe Rust, Guarded_ structs, @fn_begin, O3) | mechanical"]
-    VR["Stage 4: verify-refinement --project-dir --module (O2 MIR simulation + O3 data_guards)"]
-
-    S0 --> S1
-    S1 --> S2
-    S1 --> S2B
-    S2 -- "lock_order_deadlock" --> REP
-    REP --> S2
-    S2 -- "complete PASS" --> CG
-    S2B -- "PASS" --> CG
-    CG --> VR
-```
-
-## Crates
-
-| Crate | Responsibility |
-| --- | --- |
-| `concir-ir` | Flat CIR & Structured `SCIR` AST, `MemoryOrdering`, `ReqProgram` + `StateGluingRule`, `Contract`, `TraceMap` |
-| `concir-sem` | Lowered semantic program, static lock-protection & ordering validator |
-| `concir-codegen` | Default `Anchor` Safe Rust emitter (`#![forbid(unsafe_code)]`, `Guarded_<lock>`, `MpscChannel`, `CountingSemaphore`, `TypeHole`, `O3Obligation`) + `--mode mechanical` (`cir_trace`) |
-| `concir-engine` | Unified `HlnNet` execution engine & Ample-set Partial-Order Reduction (`--no-por` override) |
-| `concir-verify` | Contract SSoT (`validate-contract`), `check-req`, CTL/LTL + non-vacuity, `WeakOrderingHazard`, `TraceMap`-folded `causal_trace`, `verify-design`, `verify-refinement` (`O2` + `O3_data_guard`) |
-| `concir-repair` | Deterministic search-based lock-order repair & replay |
-| `concir-cli` | Unified `concir-backend` CLI binary |
-
-## CLI Reference
-
-| Command | Role |
-| --- | --- |
-| `validate-contract` / `explain-contract` | Stage 0 contract sanity check, non-vacuity enforcement & NL explanation |
-| `check-req` | Verify `concir-req-ir/1` net & extract `witness_animations` |
-| `lower` / `check` / `support` / `summarize` | Lower `SCIR` (`TraceMap`), validate semantics, compute module lock-order quotient |
-| `explore <prog> <contract> [--no-por]` | State exploration + CTL/LTL/Pattern/Health + `causal_trace` & `triage_category` |
-| `verify-design --req <r> --design <p>` | Extension stuttering refinement + `StateGluingRule` verification |
-| `repair <prog> <contract>` | Deterministic lock-order deadlock repair (`concir-repair-artifact-v1`) |
-| `codegen <prog> --out <dir> [--mode anchor\|mechanical]` | Emit verified Safe Rust `Anchor` or traced `Mechanical` Cargo crate + `codegen.json` |
-| `verify-refinement --spec <s> --impl-net <n> [--project-dir <d>] [--module <m>]` | Whole-program or modular MIR stuttering simulation (`O2`) + `O3_data_guard` check |
-
-## Build & Test
+## Quick Start (`concir`)
 
 ```bash
-cargo build --release --bin concir-backend
+# Build, lint, and test the entire workspace
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+
+# Check, verify, generate Anchor Safe Rust, and verify MIR refinement
+cargo run -p concir-cli -- check examples/account_transfer.cir
+cargo run -p concir-cli -- verify-design examples/account_transfer.cir --solver auto
+cargo run -p concir-cli -- codegen examples/account_transfer.cir --out target/tmp_anchor
+cargo run -p concir-cli -- verify-refinement --spec examples/account_transfer.cir --crate-dir target/tmp_anchor --solver auto
+
+# Track A standalone Rust crate audit & MCP manifest
+cargo run -p concir-cli -- analyze-crate target/tmp_anchor --contract examples/audit_contract.cir --require-init
+cargo run -p concir-cli -- mcp-schema
 ```
 
-(Uses `.cargo/config.toml` `[patch]` when run inside `backends/concir/` during local `UniPN` development.)
+## CLI Summary (15 Commands, Exit Codes: `0=PASS, 1=FAIL, 2=ERROR, 3=UNKNOWN`)
+
+| Group | Commands |
+| :--- | :--- |
+| Surface & IR | `fmt`, `check`, `lower`, `export-pn` |
+| Formal Verification | `verify-req`, `verify-design`, `verify-domain` |
+| Repair & Preservation | `repair-auto`, `advise`, `validate-patch`, `diff-requirements` |
+| Codegen & MIR Audit | `codegen`, `analyze-crate`, `verify-refinement` |
+| Integration | `mcp-schema` (`concir-mcp-manifest/2`) |
