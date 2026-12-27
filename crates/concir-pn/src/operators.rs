@@ -241,7 +241,7 @@ pub fn analyze_structural_invariants(net: &PnModule, max_rows: usize) -> Structu
 /// deadlock freedom under explicit soundness guards.
 pub fn analyze_timed_state_classes(net: &PnModule, max_states: usize) -> TimedAnalysisReport {
     let (model, prov) = to_universal_model(net);
-    let (tpn_net, initial, tpn_deg) = model.to_tpn_net();
+    let (timed_model, tpn_deg) = model.to_timed_skeleton();
     let mut boundary = net.envelope.soundness_boundary.clone();
     let mut degradations = DegradationReport::empty();
     merge_unipn_degradations(&mut degradations, &tpn_deg, Location::Unknown);
@@ -250,7 +250,12 @@ pub fn analyze_timed_state_classes(net: &PnModule, max_states: usize) -> TimedAn
         strategy: SearchStrategy::Bfs,
         max_states,
     };
-    let scg = match state_class_graph(&tpn_net, initial, TpnSemantics::default(), &config) {
+    let scg = match state_class_graph(
+        &timed_model.net,
+        timed_model.initial,
+        TpnSemantics::default(),
+        &config,
+    ) {
         Ok(graph) => graph,
         Err(err) => {
             boundary.push_reason(

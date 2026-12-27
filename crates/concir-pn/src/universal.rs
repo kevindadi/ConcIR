@@ -12,9 +12,9 @@ use concir_core::ty::Type;
 use concir_core::verdict::{ApproximationKind, DegradationReport, Diagnostic};
 use serde::{Deserialize, Serialize};
 use unipn::{
-    ArcDir as UnipnArcDir, CapacityPolicy, ClockPolicy, ColorSort, DataStoreSpec, ExternalCodec,
-    HlnVal, IdMap, Interval, LolaCodec, OrisCodec, PlaceId, PlaceRoleTag, PnmlCodec, ProfileFlag,
-    RomeoCodec, TapaalCodec, TinaCodec, TimingSpec, TransitionDataSpec, TransitionId,
+    ArcDir as UnipnArcDir, CapacityPolicy, ClockPolicy, ColorSort, DataStoreSpec, DataVal,
+    ExternalCodec, IdMap, Interval, LolaCodec, OrisCodec, PlaceId, PlaceRoleTag, PnmlCodec,
+    ProfileFlag, RomeoCodec, TapaalCodec, TinaCodec, TimingSpec, TransitionDataSpec, TransitionId,
     UniversalBuilder, UniversalModel, UniversalPlace, UniversalTransition, UpperBound,
 };
 
@@ -330,8 +330,8 @@ pub fn to_universal_model(net: &PnModule) -> (UniversalModel, UniversalProvenanc
         let val = init
             .vars
             .get(&v.name)
-            .map(value_to_hln_val)
-            .unwrap_or(HlnVal::Unknown);
+            .map(value_to_data_val)
+            .unwrap_or(DataVal::Unknown);
         store.init_vars.insert(v.name.clone(), val);
         if let Type::BoundedInt { lo, hi } = v.ty
             && lo <= hi
@@ -722,19 +722,19 @@ fn format_action_label(label: &ActionLabel) -> String {
     }
 }
 
-fn value_to_hln_val(value: &Value) -> HlnVal {
+fn value_to_data_val(value: &Value) -> DataVal {
     match value {
-        Value::Bool(b) => HlnVal::Bool(*b),
-        Value::Int(n) => i64::try_from(*n).map_or(HlnVal::Unknown, HlnVal::Int),
-        Value::Str(s) => HlnVal::Str(s.clone()),
-        Value::Enum(s) => HlnVal::Enum(s.clone()),
-        Value::Struct(fields) => HlnVal::Struct(
+        Value::Bool(b) => DataVal::Bool(*b),
+        Value::Int(n) => i64::try_from(*n).map_or(DataVal::Unknown, DataVal::Int),
+        Value::Str(s) => DataVal::Str(s.clone()),
+        Value::Enum(s) => DataVal::Enum(s.clone()),
+        Value::Struct(fields) => DataVal::Struct(
             fields
                 .iter()
-                .map(|(k, v)| (k.clone(), value_to_hln_val(v)))
+                .map(|(k, v)| (k.clone(), value_to_data_val(v)))
                 .collect(),
         ),
-        Value::Array(items) => HlnVal::Array(items.iter().map(value_to_hln_val).collect()),
-        Value::Unit | Value::Opaque => HlnVal::Unknown,
+        Value::Array(items) => DataVal::Array(items.iter().map(value_to_data_val).collect()),
+        Value::Unit | Value::Opaque => DataVal::Unknown,
     }
 }
