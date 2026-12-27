@@ -1,0 +1,213 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_concir")
+}
+
+fn example_path(name: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("examples")
+        .join(name)
+        .to_string_lossy()
+        .to_string()
+}
+
+#[test]
+fn cli_v2_end_to_end_commands() {
+    let at = example_path("account_transfer.cir");
+
+    // 1. check -> 0
+    let out = Command::new(bin_path()).args(["check", &at]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+
+    // 2. fmt -> 0
+    let out = Command::new(bin_path()).args(["fmt", &at]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("design AccountTransferImpl"));
+
+    // 3. export-pn --format pnml -> 0
+    let out = Command::new(bin_path())
+        .args(["export-pn", &at, "--format", "pnml", "--profile", "pt"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("<pnml"));
+
+    // 4. verify-design (N_req + N_design + refinement + Z3 SMT) -> 0
+    let out = Command::new(bin_path())
+        .args(["verify-design", &at, "--solver", "z3"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["overall"]["status"], "pass");
+    assert_eq!(json["domain_smt"]["solver_used"], "z3");
+
+    // 5. repair-auto on ABBA buggy temp file -> 0 (fixed!)
+    let tmp = std::env::temp_dir().join("concir_cli_v2_e2e");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let clean = fs::read_to_string(&at).unwrap();
+    let buggy = clean.replace(
+        "task worker_ba[bound = 2] {\n        lock acct_a {\n            lock acct_b {",
+        "task worker_ba[bound = 2] {\n        lock acct_b {\n            lock acct_a {",
+    );
+    let buggy_path = tmp.join("buggy.cir");
+    fs::write(&buggy_path, &buggy).unwrap();
+    let out = Command::new(bin_path())
+        .args(["repair-auto", buggy_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+    let rep_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep_json["status"], "fixed");
+    assert_eq!(rep_json["preservation_safe"], true);
+
+    // 6. diff-requirements rejecting dropped invariant -> 1
+    let weakened_path = tmp.join("weakened.cir");
+    fs::write(
+        &weakened_path,
+        clean.replace("invariant total_sum: a + b == 10", ""),
+    )
+    .unwrap();
+    let out = Command::new(bin_path())
+        .args([
+            "diff-requirements",
+            &at,
+            weakened_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+
+    // 7. codegen -> 0
+    let gen_dir = tmp.join("generated");
+    let out = Command::new(bin_path())
+        .args(["codegen", &at, "--out", gen_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(gen_dir.join("src/lib.rs").exists());
+    assert!(gen_dir.join("provenance_map.json").exists());
+
+    // 8. lower -> 0
+    let out = Command::new(bin_path())
+        .args(["lower", &at, "--target", "all"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let low_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(low_json["schema"], "concir-ir/2");
+    assert!(low_json["pn_req"].is_object());
+    assert!(low_json["pn_design"].is_object());
+    assert!(low_json["cs"].is_object());
+
+    // 9. verify-refinement on generated Anchor crate -> 0
+    let out = Command::new(bin_path())
+        .args([
+            "verify-refinement",
+            "--spec",
+            &at,
+            "--crate-dir",
+            gen_dir.to_str().unwrap(),
+            "--solver",
+            "z3",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let vr_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(vr_json["overall"]["status"], "pass");
+    assert_eq!(vr_json["o1_ok"], true);
+    assert_eq!(vr_json["o3_ok"], true);
+
+    // 10. analyze-crate on defective O3 crate -> 1
+    let o3_dir = tmp.join("bad_o3_crate");
+    fs::create_dir_all(o3_dir.join("src")).unwrap();
+    fs::write(
+        o3_dir.join("Cargo.toml"),
+        "[package]\nname = \"bad_o3\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        o3_dir.join("src/lib.rs"),
+        "#![forbid(unsafe_code)]\npub struct Shared { pub raw: std::cell::Cell<i64> }\npub fn bump(s: &Shared) { s.raw.set(1); }\n",
+    )
+    .unwrap();
+    let out = Command::new(bin_path())
+        .args(["analyze-crate", o3_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
+    let report_path = tmp.join("bad_o3_report.json");
+    fs::write(&report_path, &out.stdout).unwrap();
+
+    // 11. advise (json and markdown) -> 0
+    let out = Command::new(bin_path())
+        .args([
+            "advise",
+            report_path.to_str().unwrap(),
+            "--baseline",
+            &at,
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let adv_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(adv_json["schema"], "concir-repair-advice/2");
+    assert_eq!(adv_json["failure_class"]["kind"], "o3_data_guard");
+
+    let out = Command::new(bin_path())
+        .args([
+            "advise",
+            report_path.to_str().unwrap(),
+            "--baseline",
+            &at,
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("## Repair Advice"));
+
+    // 12. analyze-crate on unsafe crate -> 3 (UNKNOWN)
+    let unsafe_dir = tmp.join("unsafe_crate");
+    fs::create_dir_all(unsafe_dir.join("src")).unwrap();
+    fs::write(
+        unsafe_dir.join("Cargo.toml"),
+        "[package]\nname = \"unsafe_c\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        unsafe_dir.join("src/lib.rs"),
+        "pub fn peek(p: *const i64) -> i64 { unsafe { *p } }\n",
+    )
+    .unwrap();
+    let out = Command::new(bin_path())
+        .args(["analyze-crate", unsafe_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stdout));
+
+    // 13. mcp-schema -> 0 with 15 tools
+    let out = Command::new(bin_path()).args(["mcp-schema"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let mcp: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(mcp["schema"], "concir-mcp-manifest/2");
+    assert_eq!(mcp["tools"].as_array().unwrap().len(), 15);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
