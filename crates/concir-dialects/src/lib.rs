@@ -1,12 +1,38 @@
-//! ConcIR v2 MLIR-style dialect definitions, verifiers, and semantic requirement diffing.
+//! MLIR-style dialect definitions, static verifiers, and semantic requirement diffing.
 //!
-//! Dialects included:
-//! - [`req`]: Abstract role state machines, bounded state vars, and milestones.
+//! # Six-Dialect Matrix
+//!
+//! | Dialect | Layer | Core Entities | Primary Consumers |
+//! | :--- | :--- | :--- | :--- |
+//! | [`req`] | Requirement (lock-free) | `spec`, `state`, `milestone`, `role`, transitions | Self-check, witness animation, `N_req` bound |
+//! | [`conc`] | Concurrent design | Owned `mutex`/`rwlock`/`condvar`/`channel`/`semaphore`/`atomic`/`var`, RAII `lock`/`read`/`write`/`wait`, `scope`/`select`/`await`, `@hole`, `opaque`, `glue` | Static verifier, lock-order repair, Anchor codegen, lowering |
+//! | [`scf_cf`] | Control-flow mid-end | `scf.if`/`while`/`match`/`return` and canonical CFG `cf.*` with explicit acquire/release | Lock-order analysis, CFG lowering to `pn` |
+//! | [`cs`] | Critical-section SSA | `CriticalSection`, `InitState`, `MirFacts` (`O1`, `O3`, `lock_across_await`, `toctou_splits`, `soundness_boundary`), exit kinds (`Normal`, `EarlyReturnErr`, `DropExit`, `UnwindExit`, `Init`) | `concir-smt` (design-time and MIR code-time) |
+//! | [`spec`] | Unified obligations | `deadlock_free`, `invariant`, `conserves`, `bounds`, `monotonic`, `precedence`, `response`, `before_completion`, `order`, `reachable`, `completes`, `ctl`, `ltl` | `concir-pn`, `concir-smt`, refinement, NL back-translation |
+//! | `pn` (`concir-pn`) | Petri-net bus | `PnModule` (`unipn-ir/1`), profiles, arcs, `PnEnvelope` | `unipn`, refinement, DOT/PNML codecs |
+//!
+//! # Static Diagnostic Families
+//!
+//! - `U001`-`U006`: compilation unit / module duplicate declarations and type validation.
+//! - `R001`-`R007`: requirement (`req`) dialect errors and conflicting specifications.
+//! - `C101`-`C501`: ownership-first `conc` checks (unprotected field access, `wait` without
+//!   lock, blocking lock held across `.await`, impure `@hole` containing sync/async ops).
+//! - `S001`-`S003`: verification (`spec`) rule duplicates and malformed obligations.
+//! - `CS001`-`CS002`: critical-section SSA basic-block integrity.
+//!
+//! # Requirement Preservation Diffing
+//!
+//! [`diff`] implements semantic comparison ([`diff_requirements`]) classifying every change
+//! between baseline and candidate units as `Preserved`, `Strengthened`, `Weakened`, or `Dropped`.
+//!
+//! # Submodules
+//!
+//! - [`req`]: Abstract role state machines, bounded state variables, and milestones.
 //! - [`conc`]: Ownership-first concurrent design dialect with lexical RAII lock regions and `@hole`.
 //! - [`spec`]: Unified verification obligations (protocol temporal rules + domain SMT invariants).
 //! - [`cs`]: Critical-section SSA, `InitState`, and static MIR facts.
 //! - [`scf_cf`]: Structured control flow (`scf`) and canonical CFG (`cf`) lowering targets.
-//! - [`diff`]: Semantic requirement comparison (`diff_requirements`) guarding LLM & auto repair.
+//! - [`diff`]: Semantic requirement comparison guarding automated and LLM-driven repair.
 
 pub mod conc;
 mod conc_verify;

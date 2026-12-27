@@ -1,4 +1,23 @@
-//! Design-time and MIR-ready SMT-LIB2 domain-invariant prover (`concir-smt`).
+//! Shared design-time and MIR code-time SMT-LIB2 domain-invariant prover (`concir-smt`).
+//!
+//! # Unified Proof Pipeline
+//!
+//! Both Stage 2 (design-time `extract_design_cs`) and Stage 4 / Track A (Rust MIR
+//! `concir-mir`) lower into the same `cs` dialect (`InitState` + `CriticalSection`) and prove
+//! the exact same `spec` obligations (`conserves`, `bounds`, `monotonic`, `invariant`) via this
+//! crate:
+//! - **Base case (`ExitKind::Init`)**: checks `Mutex::new` / `RwLock::new` / resource defaults.
+//!   With [`verify_domain_invariants_with_options`] and `require_init = true`, missing or
+//!   incomplete constructors are reported as `Fail` or `Unknown` rather than skipped.
+//! - **Inductive exits**: checks every acyclic path across `Normal`, `EarlyReturnErr`,
+//!   `DropExit`, and `UnwindExit` (including checked-arithmetic overflow and user assertions).
+//! - **Track A scoping**: [`qualify_rule_expr`] rewrites bare single-lock identifiers (such as
+//!   `on pool: active >= 0`) to dotted field names (`pool.active`).
+//! - **Encoding safeguards**: negative `BoundedInt` bounds emit valid SMT-LIB2 `(- N)` syntax,
+//!   non-relational rules include machine-integer bounds for overflow fidelity, and synthetic
+//!   boolean path symbols (such as `__try_ok`) are automatically declared.
+//! - **Solver driver**: [`run_smt2`] invokes Z3 or cvc5 (`SolverKind::Auto | Z3 | Cvc5`) via
+//!   stdin/stdout and returns structured `Unsat`, `Sat { model }`, `Unknown`, or `Unavailable`.
 
 pub mod encode;
 pub mod prove;

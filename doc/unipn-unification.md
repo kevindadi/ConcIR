@@ -1,29 +1,36 @@
-# Petri 网大一统分类体系与高兼容性 UniPN 设计
+# Grand Petri-Net Unification Taxonomy and High-Compatibility UniPN Design
 
-本文面向 `third_party/UniPN`（当前已作为 Git Submodule 接入本仓库）提出一套**更大兼容性、可证明降级、且无需复现 Romeo / ORIS / TAPAAL / LoLA / Tina / CPN Tools 求解器**的统一 Petri 网分类体系与演进方案。
+This document proposes a **high-compatibility, soundly degradable** Petri-net taxonomy and
+evolution plan for `third_party/UniPN` (vendored as a git submodule in this repository) that
+interoperates with **Romeo, ORIS, TAPAAL, LoLA, Tina, CPN Tools, and ISO/IEC 15909 PNML**
+without reimplementing any third-party solver.
 
-核心直觉非常准确：
-1. **Labeled Extended P/T Net（LPN）** 是所有离散无时间 Petri 网的公共骨架，天然兼容普通 P/T 网；
-2. **时间网（TPN / PTPN / TAPAAL / Stopwatch）** 可以正交挂载在任意 LPN 节点/弧之上；
-3. **随机网（GSPN / STPN / ORIS）** 在结构上本质就是**“在时间支撑区间上附加概率密度与竞争/记忆策略的时间网”**；
-4. **着色/数据网（CPN / HLPNG / CVN / HLN）** 在正交维度上为托肯和全局存储附加类型、守卫与表达式；
-5. 因此，不需要维护 6 套彼此割裂的网结构，而是收束为 **1 个结构核 + 3 大超类 + 1 个顶层乘积格**。
+Core observation:
+1. **Labeled Extended P/T Net (`LPN`)** is the shared discrete untimed skeleton and strictly
+   subsumes ordinary P/T nets (`Label = ()`).
+2. **Timed nets (TPN / PTPN / TAPAAL / Stopwatch)** attach orthogonally onto any LPN node or arc.
+3. **Stochastic nets (GSPN / STPN / ORIS)** are structurally **timed nets whose firing support
+   intervals carry probability densities and memory/race policies**.
+4. **Colored / High-Level Data nets (CPN / HLPNG / CVN / HLN)** attach typed tokens, shared
+   variable stores, guards, and update expressions orthogonally.
+5. Therefore, instead of maintaining six disconnected net structures, the ecosystem collapses
+   into **1 structural core + 3 superclasses + 1 top product lattice**.
 
 ---
 
-## 1. 大一统分类体系（3 大超类 + 1 顶层乘积格）
+## 1. Grand Unification Taxonomy (3 Superclasses + 1 Product Lattice)
 
 ```mermaid
 flowchart TD
-    L0["Layer 0: Net&lt;PK, TK, AK&gt;<br/>Place / Transition / 6 种弧 (In, Out, Read, Inhibitor, Reset, Broadcast)<br/>Marking / IncidenceMatrix / P-T Semiflows"]
+    L0["Layer 0: Net<PK, TK, AK><br/>Place / Transition / 6 Arcs (In, Out, Read, Inhibitor, Reset, Broadcast)<br/>Marking / IncidenceMatrix / P-T Semiflows"]
 
-    LPN["超类 1: LPN (Labeled Extended P/T Net)<br/>Label = () 即普通 P/T 网<br/>容量 / 饱和 / 抑制 / 读 / 重置 / 广播弧<br/>兼容: PtNet, LabeledNet, LoLA, Tina, ISO PNML ptnet"]
+    LPN["Superclass 1: LPN (Labeled Extended P/T Net)<br/>Label = () yields ordinary P/T net<br/>Capacity / saturation / read / inhibitor / reset / broadcast arcs<br/>Compat: PtNet, LabeledNet, LoLA, Tina, ISO PNML ptnet"]
 
-    GTSPN["超类 2: GTSPN (Generalized Timed &amp; Stochastic Net)<br/>LPN + TimingSpec (支撑区间 / 优先级 / Stopwatch / 弧年龄区间)<br/>+ 可选 Stochastic Distribution &amp; ClockPolicy<br/>兼容: TpnNet, TimedNet(PTPN), Romeo, TAPAAL, ORIS STPN, GreatSPN GSPN"]
+    GTSPN["Superclass 2: GTSPN (Generalized Timed & Stochastic Net)<br/>LPN + TimingSpec (support interval / priority / stopwatch / arc age interval)<br/>+ optional stochastic Distribution & ClockPolicy<br/>Compat: TpnNet, TimedNet(PTPN), Romeo, TAPAAL, ORIS STPN, GreatSPN GSPN"]
 
-    HLPN["超类 3: CPN / HLPN (Colored &amp; High-Level Data Net)<br/>LPN + Typed Tokens / Data Store / Guard / Update Expressions<br/>兼容: CvnNet, HlnNet, ConcIR conc, CPN Tools, ISO PNML HLPNG, Data PN"]
+    HLPN["Superclass 3: CPN / HLPN (Colored & High-Level Data Net)<br/>LPN + Typed Tokens / Data Store / Guard / Update Expressions<br/>Compat: CvnNet, HlnNet, ConcIR conc, CPN Tools, ISO PNML HLPNG, Data PN"]
 
-    UNIV["顶层乘积格: UniversalNet = LPN ⊕ Timing/Stochastic ⊕ Color/Data<br/>对齐 Timed CPN / ORIS Colored &amp; Guarded STPN / unipn-ir/1"]
+    UNIV["Top Product Lattice: UniversalNet = LPN + Timing/Stochastic + Color/Data<br/>Aligns Timed CPN / ORIS Colored & Guarded STPN / unipn-ir/1"]
 
     L0 --> LPN
     LPN --> GTSPN
@@ -32,94 +39,108 @@ flowchart TD
     HLPN --> UNIV
 ```
 
-### 1.1 Layer 0：统一结构核（已存在于 [third_party/UniPN/src/net/mod.rs](file:///E:/local-repos/ConcIR/third_party/UniPN/src/net/mod.rs)）
+### 1.1 Layer 0: Shared Structural Core ([third_party/UniPN/src/net/mod.rs](file:///E:/local-repos/ConcIR/third_party/UniPN/src/net/mod.rs))
 
-固定不变的图结构与代数接口：
-- `Place<PK>`、`Transition<TK>`、`Arc<AK>`；
-- 统一 6 种弧语义：`Input`、`Output`、`Read`（测试不消耗）、`Inhibitor`（零/阈值抑制）、`Reset`（清空）、`Broadcast { to }`（原子搬移 `0..=N` 托肯，精准覆盖 `notify_all` 与 flush 弧）；
-- 与结构解耦的 `Marking`、`State<E>`、`IncidenceMatrix` 与 P/T-semiflows（Farkas 结构不变量）。
+Fixed graph representation and algebraic interface:
+- `Place<PK>`, `Transition<TK>`, `Arc<AK>`;
+- Six unified arc semantics: `Input`, `Output`, `Read` (non-consuming test), `Inhibitor`
+  (zero/threshold blocking), `Reset` (empty place), and `Broadcast { to }` (atomically move
+  `0..=N` tokens, modeling `notify_all` and flush arcs);
+- Decoupled `Marking`, `State<E>`, `IncidenceMatrix`, and Farkas P/T-semiflows.
 
-### 1.2 超类 1：Labeled Extended P/T Net（`LPN`）
+### 1.2 Superclass 1: Labeled Extended P/T Net (`LPN`)
 
-`LPN` 在结构核上只增加可配置标签 `(PL, TL)`、容量 `capacity: Option<usize>` 与饱和策略 `saturate: bool`：
-- 当 `PL = ()`、`TL = ()` 时退化为严格意义上的普通 P/T 网；
-- 当 `PL = PlaceClass<()>`、`TL = TransitionType` 时即为现有的 `PtNet`（ConcBugDect MIR→PN）；
-- 兼容生态：**LoLA (`.lola`)、Tina (`.net`)、ISO/IEC 15909 PNML `ptnet`**，以及现有 `UniPN::pt` 与 `UniPN::labeled`。
+Adds configurable node labels `(PL, TL)`, optional `capacity: Option<usize>`, and `saturate: bool`:
+- `PL = ()`, `TL = ()` degenerates strictly to an ordinary P/T net;
+- `PL = PlaceClass<()>`, `TL = TransitionType` recovers `PtNet` (ConcBugDect MIR-to-PN);
+- Compatible ecosystem: **LoLA (`.lola`), Tina (`.net`), ISO/IEC 15909 PNML `ptnet`**, plus
+  existing `UniPN::pt` and `UniPN::labeled`.
 
-### 1.3 超类 2：Generalized Timed & Stochastic Net（`GTSPN`）
+### 1.3 Superclass 2: Generalized Timed & Stochastic Net (`GTSPN`)
 
-为什么随机网本质上是“换壳时间网”？因为任意一个变迁的随机触发分布 $D$ 都唯一对应一个**非负实数支撑区间（Support Interval）**：
+Every stochastic firing distribution $D$ uniquely induces a **non-negative real support
+interval `support(D) -> Interval`**:
 
-| 分布变体 `Distribution` | 典型工具 | 规范支撑区间 `support(D) -> Interval` | 概率/竞争语义 |
+| `Distribution` Variant | Typical Tool | Canonical `support(D) -> Interval` | Race / Probability Semantics |
 | :--- | :--- | :--- | :--- |
-| `Immediate { weight, priority }` | GSPN / ORIS | $[0, 0]$ | 瞬时零耗时，高优先级先发，同优先级按权重随机竞争 |
-| `Deterministic(d)` | DTPN / STPN / Romeo | $[d, d]$ | 精确延迟 $d$ 触发 |
-| `Exponential { rate }` | SPN / GSPN / ORIS | $(0, +\infty)$ | 无记忆指数速率 $\lambda$（等价于连续时间马尔可夫链竞争） |
-| `Uniform { lo, hi }` | STPN / ORIS | $[lo, hi]$ | 区间均匀密度 |
-| `Erlang { k, rate }` | STPN / ORIS | $(0, +\infty)$ | $k$ 阶相型分布 |
-| `ExpPolynomial { support, expr }` | ORIS (SIRIO) | `support` | 分段指数多项式（支持任意 STPN 瞬态/稳态分析） |
-| `General { support, kind }` | 通用随机网 | `support` | 保留外部工具原始分布参数，不丢失序列化信息 |
+| `Immediate { weight, priority }` | GSPN / ORIS | `[0, 0]` | Zero delay; highest priority fires first, ties broken by weight |
+| `Deterministic { delay }` | DTPN / STPN / Romeo | `[delay, delay]` | Exact deterministic firing time `delay` |
+| `Exponential { rate }` | SPN / GSPN / ORIS | `(0, +inf)` | Memoryless exponential race with rate `rate` (CTMC semantics) |
+| `Uniform { lo, hi }` | STPN / ORIS | `[lo, hi]` | Uniform density over `[lo, hi]` |
+| `Erlang { stages, rate }` | STPN / ORIS | `(0, +inf)` | `stages`-phase Erlang distribution |
+| `ExpPolynomial { support, formula }` | ORIS (SIRIO) | `support` | Piecewise exponential-polynomial density (transient/steady-state STPN) |
+| `General { support, kind, params_json }` | Generic stochastic | `support` | Preserves arbitrary external distribution parameters losslessly |
 
-在此基础上正交叠加三个经典时间/抢占属性，即可一网通吃主流时间与随机工具：
-- **变迁级时间窗**（`Interval { lower, lower_open, upper }`）→ 覆盖 Merlin–Farber `TpnNet` / Tina；
-- **弧级时间区间**（`ArcTiming { age_interval }`）→ 覆盖 **TAPAAL** Timed-Arc Petri Net；
-- **优先级 / 核绑定 / 停表与记忆策略**（`priority`、`core`、`suspendable`、`ClockPolicy::{AgeMemory, EnablingMemory, Resampling}`）→ 统一覆盖 **Romeo Stopwatch TPN**、**PTPN (`UniPN::timed`)** 与 **ORIS STPN** 记忆语义。
+Orthogonally attaching three classical timing/preemption attributes covers mainstream timed and
+stochastic tools under one model:
+- **Transition firing interval** (`Interval { lower, lower_open, upper }`): Merlin-Farber `TpnNet` / Tina.
+- **Arc age interval** (`ArcTiming { age_interval }`): **TAPAAL** Timed-Arc Petri Nets.
+- **Priority / core binding / stopwatch & memory policy** (`priority`, `core`, `suspendable`,
+  `ClockPolicy::{EnablingMemory, AgeMemory, Resampling}`): unifies **Romeo Stopwatch TPN**,
+  **PTPN (`UniPN::timed`)**, and **ORIS STPN** memory semantics.
 
-### 1.4 超类 3：Colored / High-Level Data Net（`CPN` / `HLPN`）
+### 1.4 Superclass 3: Colored / High-Level Data Net (`CPN` / `HLPN`)
 
-在 `LPN` 上叠加两个正交维度即可兼容所有主流高级网：
-- **托肯颜色（Color）**：支持无色计数托肯、`ThreadId` / 调用栈帧（`HlnNet`）以及强类型结构化值（`CPN Tools` / `HLPNG`）；
-- **全局数据存储与守卫/更新（Data）**：`VarStore` + 三值守卫表达式（`CoreExpr` / `BoolExpr`）+ 更新动作，统一覆盖 **`UniPN::cvn`、`UniPN::hln`、Data Petri Nets** 以及 ConcIR 的 `conc` 方言。
+Adds two orthogonal axes on top of `LPN`:
+- **Token colors**: colorless counters, `ThreadId` + call-stack frames (`HlnNet`), or typed
+  structured values (`CPN Tools` / `HLPNG`).
+- **Global store, guards, and updates**: `VarStore`, three-valued guard expressions (`CoreExpr` /
+  `BoolExpr`), and simultaneous updates, covering **`UniPN::cvn`, `UniPN::hln`, Data Petri Nets**,
+  and ConcIR's `conc` dialect.
 
-### 1.5 顶层乘积格：`UniversalNet`
+### 1.5 Top Product Lattice: `UniversalNet`
 
 ```text
-UniversalNet = LPN ⊕ Option<TimingSpec> ⊕ Option<ColorDataSpec>
+UniversalNet = LPN + Option<TimingSpec> + Option<ColorDataSpec>
 ```
 
-通过能力标记 `UnipnProfile`（位标志组合：`PT | LABELED | COLOR | DATA | TIME | ARC_TIME | STOCHASTIC`），模型只激活自己真正用到的维度：
-- 未启用 `Time`/`Stochastic` 时不引入任何时钟开销；
-- 对接 `ConcIR` 的 `unipn-ir/1`（见 [model.rs](file:///E:/local-repos/ConcIR/crates/concir-pn/src/model.rs)）时实现零阻抗映射。
+A bitflag `UnipnProfile` (`PT | LABELED | COLOR | DATA | TIME | ARC_TIME | STOCHASTIC`) activates
+only the dimensions a model actually uses:
+- Models without `TIME`/`STOCHASTIC` pay zero clock overhead;
+- Maps cleanly to ConcIR's `unipn-ir/1` ([model.rs](file:///E:/local-repos/ConcIR/crates/concir-pn/src/model.rs)).
 
 ---
 
-## 2. 遗忘函子（Forgetful Functors）与三值健全性矩阵
+## 2. Forgetful Functors and Three-Valued Soundness Matrix
 
-既然 `GTSPN` 与 `HLPN` 是 `LPN` 的正交扩张，那么**任意跨工具转换都可以建模为单调、可审计的遗忘函子**，并强制写入 `DegradationReport`：
+Cross-tool conversions are modeled as explicit, auditable **forgetful functors** that record every
+lossy step in `DegradationReport`:
 
 ```text
 UniversalNet
-   ├──[forget density, keep support(D)]──▶ TimedNet (TPN + ArcTime + Policy)
-   │                                           └──[forget time & priority]──▶ LPN
-   ├──[finite bounded unfolding]─────────▶ LPN (Exact, 若变量/颜色域有限)
-   └──[strip colors / guards / updates]──▶ LPN (OverApprox)
+   |--[forget density, keep support(D)]--> TimedNet (TPN + ArcTime + Policy)
+   |                                           |--[forget time & priority]--> LPN
+   |--[finite bounded unfolding]---------> LPN (Exact when color/data domains are finite)
+   |--[strip colors / guards / updates]--> LPN (OverApprox)
 ```
 
-| 转换步骤 | 近似关系 (`ApproximationKind`) | Safety（无死锁/互斥） | Liveness（可达/活性） | Refinement（精化） | Timed / 概率 SLA |
+| Conversion | `ApproximationKind` | Safety (deadlock/mutex) | Liveness | Refinement | Timed / Stochastic SLA |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `UniversalNet` 精确导出到支持同 Profile 的工具 | `Exact` | 健全 | 健全 | 健全 | 健全 |
-| `CPN/Data → LPN`（有限域精确展开） | `Exact` | 健全 | 健全 | 健全 | N/A |
-| `STPN → TPN`（丢弃概率密度，保留 `support(D)`） | `OverApprox` | **健全**（无违背可保真） | 不可用于证 PASS (`Unknown`) | 不可用于证 PASS (`Unknown`) | 不可用于证 PASS (`Unknown`) |
-| `TPN → LPN`（丢弃时间窗/优先级/Stopwatch） | `OverApprox` | **健全** | 不可用于证 PASS (`Unknown`) | 不可用于证 PASS (`Unknown`) | 不可用于证 PASS (`Unknown`) |
-| `CPN/Data → LPN`（剥离守卫/变量更新） | `OverApprox` | **健全** | 不可用于证 PASS (`Unknown`) | 不可用于证 PASS (`Unknown`) | N/A |
+| Exact export to matching profile | `Exact` | Sound | Sound | Sound | Sound |
+| `CPN/Data -> LPN` (finite unfolding) | `Exact` | Sound | Sound | Sound | N/A |
+| `STPN -> TPN` (drop density, keep `support(D)`) | `OverApprox` | **Sound** | `Unknown` | `Unknown` | `Unknown` |
+| `TPN -> LPN` (drop intervals/priority/stopwatch) | `OverApprox` | **Sound** | `Unknown` | `Unknown` | `Unknown` |
+| `CPN/Data -> LPN` (strip guards/updates) | `OverApprox` | **Sound** | `Unknown` | `Unknown` | N/A |
 
-上述矩阵与本仓库 [verdict.rs](file:///E:/local-repos/ConcIR/crates/concir-core/src/verdict.rs) 中的 `Verdict::sound_pass` 完全对齐：任何 `OverApprox` 降级都**永不把 `Liveness` / `Refinement` / `Timed` / `SLA` 误报为 `PASS`**。
+This aligns directly with [verdict.rs](file:///E:/local-repos/ConcIR/crates/concir-core/src/verdict.rs):
+`Verdict::sound_pass` never downgrades `Unknown` to `Pass` when an `OverApprox` degradation is
+unsound for the target property polarity.
 
 ---
 
-## 3. 面向更高兼容性 `UniPN` 的 Rust 类型与演进草案
+## 3. Rust Type Sketch and Evolution Path for `UniPN`
 
-### 3.1 统一载荷草案（不破坏 `Net<PK, TK, AK>` 核心）
+### 3.1 Additive Payload Types (Leaving `Net<PK, TK, AK>` Unchanged)
 
 ```rust
-/// 统一记忆 / 停表策略（覆盖 ORIS STPN 与 Romeo Stopwatch）
+/// Unified clock memory / stopwatch policy (covers ORIS STPN and Romeo stopwatches).
 pub enum ClockPolicy {
-    EnablingMemory, // 失能即清零
-    AgeMemory,      // 失能冻结年龄（等价于 Stopwatch 停表）
-    Resampling,     // 每次状态变化重采样
+    EnablingMemory, // reset clock when disabled
+    AgeMemory,      // freeze clock when disabled (equivalent to stopwatch)
+    Resampling,     // resample firing delay on every state change
 }
 
-/// 随机分布载荷（每种分布均实现 support() -> Interval）
+/// Stochastic firing distribution; every variant maps to `support() -> Interval`.
 pub enum Distribution {
     Immediate { weight: f64, priority: i32 },
     Deterministic { delay: f64 },
@@ -130,51 +151,53 @@ pub enum Distribution {
     General { support: Interval, kind: String, params_json: String },
 }
 
-/// 统一时间与随机属性（挂载在变迁上）
+/// Transition-level timing and optional stochastic annotation.
 pub struct TimingSpec {
-    pub interval: Interval,                 // 若含 distribution，默认由 distribution.support() 派生
+    pub interval: Interval,                 // defaults to distribution.support() when present
     pub priority: i32,
-    pub core: Option<i32>,                  // PTPN 核绑定
-    pub policy: ClockPolicy,                // AgeMemory 即 Stopwatch
-    pub urgent: bool,                       // TAPAAL 紧急变迁
-    pub distribution: Option<Distribution>, // 随机网仅多此可选字段
+    pub core: Option<i32>,                  // PTPN core binding
+    pub policy: ClockPolicy,                // AgeMemory acts as stopwatch
+    pub urgent: bool,                       // TAPAAL urgent transition
+    pub distribution: Option<Distribution>, // stochastic nets simply populate this field
 }
 
-/// 弧级时间属性（挂载在 Arc 上，用于 TAPAAL Timed-Arc）
+/// Arc-level age interval (TAPAAL Timed-Arc Petri Nets).
 pub struct ArcTiming {
     pub age_interval: Option<Interval>,
 }
 
-/// 统一颜色与数据载荷（挂载在变迁 / 弧上）
+/// Transition / arc color and data annotation.
 pub struct ColorDataSpec {
-    pub guard: Option<String>,              // 规范表达式文本或 CoreExpr
+    pub guard: Option<String>,
     pub updates: Vec<(String, String)>,
-    pub arc_expr: Option<String>,           // CPN 弧表达式
+    pub arc_expr: Option<String>,
 }
 ```
 
-### 3.2 与现有 `UniPN` 6 个分散前端的兼容收束路径
+### 3.2 Zero-Breakage Consolidation of Existing `UniPN` Frontends
 
-`third_party/UniPN` 现有的 6 个前端完全可以保留为**零破坏的类型别名 / 薄包装**：
-- `pt::PtNet`、`labeled::LabeledNet` → 归入超类 1（`LPN`）
-- `tpn::TpnNet`、`timed::TimedNet` → 归入超类 2（`GTSPN`）
-- `cvn::CvnNet`、`hln::HlnNet` → 归入超类 3（`CPN / HLPN`）
+The 6 existing frontends in `third_party/UniPN` remain intact as zero-breakage aliases/wrappers:
+- `pt::PtNet`, `labeled::LabeledNet` -> Superclass 1 (`LPN`)
+- `tpn::TpnNet`, `timed::TimedNet` -> Superclass 2 (`GTSPN`)
+- `cvn::CvnNet`, `hln::HlnNet` -> Superclass 3 (`CPN / HLPN`)
 
-后续可在 `UniPN` 中增量新增一个 `universal` 模块（组合 `Net<UniversalPlace, UniversalTransition, UniversalArc>`），并提供：
-- `From<PtNet>` / `From<LabeledNet>` / `From<TpnNet>` / `From<TimedNet>` / `From<CvnNet>` / `From<HlnNet>`（无损提升）；
-- `forget_stochastic() -> (TpnNet, DegradationReport)`、`forget_timing() -> (LpnNet, DegradationReport)`、`forget_data() -> (LpnNet, DegradationReport)`（显式可审计降级）。
+Incremental PRs on `UniPN` can introduce a `universal` module (`Net<UniversalPlace,
+UniversalTransition, UniversalArc>`) with lossless `From<...>` lifts from all 6 frontends plus
+explicit `forget_stochastic() -> (TpnNet, DegradationReport)`,
+`forget_timing() -> (LpnNet, DegradationReport)`, and
+`forget_data() -> (LpnNet, DegradationReport)`.
 
-### 3.3 外部生态互操作接口（不复现求解器）
+### 3.3 External Tool Interoperability Interfaces (Without Reimplementing Solvers)
 
 ```rust
-/// 格式编解码器：只做模型读写 + 降级报告 + ID 溯源映射表
+/// Format codec: read/write external model formats + degradation report + ID provenance map.
 pub trait ExternalCodec {
     fn format_id(&self) -> &'static str; // "pnml" | "lola" | "tina" | "romeo" | "oris" | "tapaal" | "cpn"
     fn import(&self, input: &str) -> Result<(UniversalNet, DegradationReport), CodecError>;
     fn export(&self, net: &UniversalNet) -> Result<(String, IdMap, DegradationReport), CodecError>;
 }
 
-/// 外部求解器驱动：像调用 Z3/cvc5 一样调度 Romeo / ORIS / Tina / LoLA
+/// External solver driver: invoke Romeo / ORIS / Tina / LoLA like Z3 or cvc5.
 pub trait PnBackend {
     fn backend_id(&self) -> &'static str;
     fn supported_profiles(&self) -> UnipnProfile;
@@ -182,8 +205,8 @@ pub trait PnBackend {
 }
 ```
 
-推荐推进优先级：
-1. **阶段 A**：在 `UniPN` 落地 `TimingSpec` + `Distribution` + `forget_*` 降级函子，保持现有 6 个前端别名 100% 兼容；
-2. **阶段 B**：实现 **PNML（含读弧/抑制弧）+ Tina `.net` + LoLA `.lola`** 双向 Codec 与子进程驱动，即刻获得超大 P/T 状态空间求解能力；
-3. **阶段 C**：实现 **Romeo `.xml`**（复用 TCTL / Stopwatch / 参数时间网）与 **TAPAAL `.tapn`** Codec；
-4. **阶段 D**：实现 **ORIS (SIRIO)** 适配层，支持带分布 STPN 导入导出及概率 SLA 校验，并通过 `IdMap -> FusedLoc` 将反例回流给 `concir-repair` 与 LLM 修复闭环。
+Recommended PR rollout order on `UniPN`:
+1. **PR 1 (`LPN` / `universal` core)**: `UnipnProfile`, `UniversalNet`, lossless `From<PtNet | LabeledNet>` lifts, and explicit `forget_*` degradation helpers.
+2. **PR 2 (`GTSPN` timed + stochastic)**: `ClockPolicy`, `Distribution` with `support() -> Interval`, `TimingSpec`, `ArcTiming`, and lossless `From<TpnNet | TimedNet>` lifts.
+3. **PR 3 (`CPN / HLPN` color + data)**: `ColorDataSpec` and lossless `From<CvnNet | HlnNet>` lifts into `UniversalNet`.
+4. **PR 4 (Codecs & backend traits)**: `ExternalCodec` / `PnBackend` traits plus PNML (with read/inhibitor arcs), Tina `.net`, LoLA `.lola`, Romeo `.xml`, TAPAAL `.tapn`, and ORIS adapter drivers returning `IdMap -> FusedLoc` counterexamples for `concir-repair`.

@@ -1,6 +1,35 @@
 //! Unified Petri-net interchange IR (`unipn-ir/1`), cross-profile conversion,
 //! PNML/DOT interoperability, bounded state-space exploration, obligation checking,
 //! and unified stuttering refinement backed by `unipn`.
+//!
+//! # Narrow Waist and Profile Lattice
+//!
+//! [`PnModule`] (`unipn-ir/1`) is the single interchange layer connecting requirements (`N_req`),
+//! concurrent designs (`N_design`), Rust MIR (`N_impl`), and external Petri-net tools:
+//! - [`Profile::Pt`]: places, transitions, weighted/read/inhibitor/broadcast arcs, labels, spans.
+//! - [`Profile::Color`]: colored thread/role tokens and invocation scope multiplicity.
+//! - [`Profile::Data`]: bounded variable store, `CoreExpr` guards/updates, and RW footprints.
+//! - [`Profile::Time`]: transition firing time windows.
+//!
+//! Each net carries a [`PnEnvelope`] holding projection rules (`AlphabetFilter`), state
+//! gluing invariants (`GluingRule`), an explicit `DegradationReport`, and a `SoundnessBoundary`.
+//!
+//! # Explicit Degradation Contract
+//!
+//! Cross-profile conversion (such as [`strip_to_pt_profile`] or [`export_pnml`]) never drops
+//! semantics silently: removed colors, variables, guards, updates, time windows, or broadcast
+//! arcs are appended as `OverApprox` entries in `envelope.degradations`. Downstream verdicts
+//! pass through `Verdict::sound_pass`, so `OverApprox` may prove `Safety` but never downgrades
+//! `Liveness` or `Relational` refinement checks from `Unknown` to `Pass`.
+//!
+//! # Unified Stuttering Refinement
+//!
+//! [`check_pn_refinement`] runs the same stuttering simulation engine (backed by `unipn`) for
+//! both verification boundaries:
+//! - **Stage 2 (`N_req <= N_design`)**: `AlphabetFilter::MilestoneOnly` plus `gluing` rules and
+//!   milestone liveness to block vacuous pruning.
+//! - **Stage 4 (`N_impl <= N_design`)**: `AlphabetFilter::SyncAndCompletion` forbidding new
+//!   deadlocks and lock-holding silent divergence cycles.
 
 pub mod convert;
 pub mod explore;

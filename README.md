@@ -2,16 +2,16 @@
 
 Clean-slate **MLIR-style multi-dialect concurrency IR**, `unipn-ir/1` Petri-net interchange, Z3/cvc5 domain SMT proving, `#![forbid(unsafe_code)]` Anchor Safe Rust codegen, compiler-backed Rust MIR extraction (`rustc --emit=mir`), and LLM-interactive hybrid repair with a 4-gate requirement-preservation funnel.
 
-- Architecture & refactoring plan: [doc/v2-refactor-plan.md](file:///E:/local-repos/ConcIR/doc/v2-refactor-plan.md)
-- Complete user guide: [doc/v2-guide.md](file:///E:/local-repos/ConcIR/doc/v2-guide.md)
+- Architecture diagrams & crate index: [doc/architecture.md](file:///E:/local-repos/ConcIR/doc/architecture.md)
 - Grand Petri-net unification & UniPN design: [doc/unipn-unification.md](file:///E:/local-repos/ConcIR/doc/unipn-unification.md)
+- Detailed design & API docs: run `cargo doc --workspace --no-deps --open` (all documentation lives in English crate-level rustdocs)
 - Examples: [examples/](file:///E:/local-repos/ConcIR/examples)
 
 ## Workspace Topology (10 Crates)
 
 ```mermaid
 flowchart LR
-    UNIPN["unipn (unipn-ir / POR / Temporal / Refinement)"]
+    UNIPN["unipn (third_party/UniPN submodule)"]
     CORE["concir-core (Arena / CoreExpr / FusedLoc / Interfaces / Verdict)"]
     DIAL["concir-dialects (req / conc / scf / cf / cs / spec / diff)"]
     DSL["concir-dsl (.cir Parser / Formatter / JSON-AST)"]
@@ -50,7 +50,8 @@ git submodule update --init
 ```
 
 ```bash
-# Build, lint, and test the entire workspace
+# Build docs, lint, and test the entire workspace
+cargo doc --workspace --no-deps
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 

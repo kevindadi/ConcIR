@@ -1,11 +1,42 @@
 //! Unified `concir` CLI binary exposing deterministic verification, export,
-//! repair, requirement-diff, and Anchor Safe Rust codegen commands.
+//! repair, requirement-diff, codegen, and Rust MIR analysis commands.
 //!
-//! Exit codes aligned with `ConcPlanVerify`:
+//! # Workflows
+//!
+//! - **Track A (Code-First)**: `concir analyze-crate <crate_dir> --contract <verify.cir> --require-init --solver auto`
+//! - **Track B (Plan-First)**: `check` -> `verify-req` -> `verify-design` -> `codegen` -> `verify-refinement`
+//!
+//! # Commands (15 Total)
+//!
+//! | Group | Command | Role |
+//! | :--- | :--- | :--- |
+//! | Surface & IR | `fmt` | Canonical 4-space idempotent `.cir` formatter |
+//! | Surface & IR | `check` | Static dialect verification (`U`/`R`/`C`/`S`/`CS`) |
+//! | Surface & IR | `lower` | Emit lowered `concir-ir/2` JSON (`pn_req`, `pn_design`, `cs`) |
+//! | Surface & IR | `export-pn` | Export `unipn-ir/1` as JSON, DOT, or PNML with degradations |
+//! | Verification | `verify-req` | Verify requirement net `N_req` and deadlock freedom |
+//! | Verification | `verify-design` | Verify `N_design`, `N_req <= N_design` refinement, and design SMT |
+//! | Verification | `verify-domain` | Run SMT domain invariants across `InitState` and critical sections |
+//! | Repair | `repair-auto` | Run Loop 0 deterministic ABBA lock-order repair |
+//! | Repair | `advise` | Compress failure JSON into `concir-repair-advice/2` (JSON/Markdown) |
+//! | Repair | `validate-patch` | Run 4-gate requirement-preservation acceptance funnel |
+//! | Repair | `diff-requirements` | Classify spec diffs as `Preserved`/`Strengthened`/`Weakened`/`Dropped` |
+//! | Code & MIR | `codegen` | Emit `#![forbid(unsafe_code)]` Anchor Safe Rust and `provenance_map.json` |
+//! | Code & MIR | `analyze-crate` | Track A Rust MIR audit (`O1`/`O3`/`await`/`TOCTOU`/boundary/SMT) |
+//! | Code & MIR | `verify-refinement` | Track B Stage 4 code-to-design refinement (`O1+O2+O3+SMT`) |
+//! | Integration | `mcp-schema` | Emit deterministic `concir-mcp-manifest/2` tool manifest |
+//!
+//! # Wire Schemas
+//!
+//! `unipn-ir/1`, `concir-ir/2`, `concir-repair-advice/2`, `concir-patch/1`,
+//! `concir-provenance/2`, and `concir-mcp-manifest/2`.
+//!
+//! # Exit Codes
+//!
 //! - `0`: PASS / OK
 //! - `1`: FAIL / rejected patch
 //! - `2`: usage / parse / I/O error
-//! - `3`: UNKNOWN (truncated / unsound approximation / solver unavailable)
+//! - `3`: UNKNOWN (truncated / unsound approximation / incomplete boundary / solver unavailable)
 
 mod code_commands;
 mod commands;

@@ -1,10 +1,26 @@
-//! Compiler-backed Rust MIR extractor (`concir-mir`) producing:
-//! - `impl_net: PnModule` (`unipn-ir/1` synchronization + modeled-state Petri net)
-//! - `cs: CsModule` (`InitState`, path-sensitive `CriticalSection`s with all exit kinds,
-//!   and `MirFacts`: `O1`, `O3`, `lock_across_await`, `toctou_splits`, `soundness_boundary`)
+//! Compiler-backed Rust MIR extractor (`concir-mir`).
 //!
-//! Uses `rustc --edition 2024 --crate-type lib --emit=mir -Z mir-include-spans` directly so
-//! no `rustc-dev` installation is required and no artifacts are written into the target crate.
+//! Produces two unified IR payloads directly from real Rust crates without requiring
+//! `rustc-dev` (`rustc_private`) and without writing build artifacts into the target crate:
+//! - `impl_net`: [`PnModule`] (`unipn-ir/1`) whose `ActionLabel::Sync` and
+//!   `ActionLabel::FnComplete` alphabet matches `concir_passes::lower_design_to_pn` for unified
+//!   Stage 4 stuttering refinement. Handles `RwLock` weights, condvar `wait_while` reacquire
+//!   unwrap deduplication, transparent `mpsc` receiver mutexes, CFG-ordered `std::thread::scope`
+//!   loop bounds, and unreachable `SwitchInt` arm pruning.
+//! - `cs`: `CsModule` containing constructor `InitState` snapshots, path-sensitive
+//!   `CriticalSection` CFGs across `Normal`, `EarlyReturnErr`, `DropExit`, and `UnwindExit`,
+//!   and static `MirFacts`:
+//!   - `O1` hole purity (flags sync/async calls inside `@hole_begin .. @hole_end`).
+//!   - `O3` data guards (forward must-hold lock dataflow + unguarded `Shared` field checks).
+//!   - `lock_across_await` (inspects coroutine `Suspend*` variant layouts for blocking guards).
+//!   - `toctou_splits` (flow-sensitive `live_taint` / `released_taint` may-dataflow detecting
+//!     carried values reused across lock release and reacquire).
+//!   - `soundness_boundary` (token-aware scanning for `unsafe` blocks/items, `extern` FFI,
+//!     `static mut`, raw pointers, and dynamic lock collections without false positives on
+//!     `#![forbid(unsafe_code)]`, comments, or string literals).
+//!
+//! Invokes `rustc --edition 2024 --crate-type lib --emit=mir -Z mir-include-spans` directly,
+//! parsing Windows drive-letter paths safely from the right when extracting `RustSpan` comments.
 
 pub mod analyze_facts;
 pub mod build_cs;
