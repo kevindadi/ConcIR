@@ -1,0 +1,17 @@
+[package]
+name = "concir-smt"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+concir-core.workspace = true
+concir-dialects.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+concir-dsl.workspace = true
+concir-passes.workspace = true
+
+[lints]
+workspace = true

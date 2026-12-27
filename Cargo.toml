@@ -5,6 +5,9 @@ members = [
     "crates/concir-dsl",
     "crates/concir-pn",
     "crates/concir-passes",
+    "crates/concir-smt",
+    "crates/concir-codegen",
+    "crates/concir-mir",
 ]
 resolver = "2"
 
@@ -23,3 +26,4 @@ concir-core = { path = "crates/concir-core" }
 concir-dialects = { path = "crates/concir-dialects" }
 concir-dsl = { path = "crates/concir-dsl" }
 concir-pn = { path = "crates/concir-pn" }
+concir-passes = { path = "crates/concir-passes" }
