@@ -2,7 +2,7 @@
 
 `third_party/UniPN` (`kevindadi/UniPN` v0.4.0) is vendored as a non-recursive git submodule serving as ConcIR's **unified higher-order and symbolic intermediate-layer Petri-net library**.
 
-All legacy tool-specific Petri-net frontends (`pt`, `cvn`, `hln`, `timed`, `tpn`, `labeled`) and `transfer/` have been retired in `kevindadi/UniPN#10`. `UniPN` v0.4.0 adds generic token algebra (`Marking<T>`, `TokenBag<V>`, `TokenInit`), symbolic terms and parametric instantiation (`Expr::Param`, `ParamInterval`, `ParamSpec`, `instantiate()`), action-generic `TransitionSystem` / `ReachabilityGraph<S, A>`, lossless `unipn-model/2` JSON (`JsonCodec` behind optional feature `json`), and native DPN / numeric-token CPN execution (`HigherOrderNetView`, `BuiltinHigherOrderBackend`), hardened by `proptest` differential suites and standalone `cargo-fuzz` targets.
+All legacy tool-specific Petri-net frontends (`pt`, `cvn`, `hln`, `timed`, `tpn`, `labeled`) and `transfer/` have been retired in `kevindadi/UniPN#10`. `UniPN` v0.4.0 adds generic token algebra (`Marking<T>`, `TokenBag<V>`, `TokenInit`), symbolic terms and parametric instantiation (`Expr::Param`, `ParamInterval`, `ParamSpec`, `instantiate()`), action-generic `TransitionSystem` / `ReachabilityGraph<S, A>`, lossless `unipn-model/2` JSON (`JsonCodec` behind optional feature `json`), native DPN / numeric-token CPN execution (`HigherOrderNetView`, `BuiltinHigherOrderBackend`), and joint dense-time + higher-order state-class reachability (`TimedStateClass<S, K>`, `TimedHigherOrderSpace`, `explore_timed_higher_order`), hardened by `proptest` differential suites and standalone `cargo-fuzz` targets.
 
 For full architecture and developer documentation, see the two canonical docs inside the submodule:
 
