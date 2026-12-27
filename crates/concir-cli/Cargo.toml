@@ -17,6 +17,7 @@ concir-smt.workspace = true
 concir-codegen.workspace = true
 concir-repair.workspace = true
 concir-mir.workspace = true
+unipn.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

@@ -6,14 +6,15 @@
 //! - **Track A (Code-First)**: `concir analyze-crate <crate_dir> --contract <verify.cir> --require-init --solver auto`
 //! - **Track B (Plan-First)**: `check` -> `verify-req` -> `verify-design` -> `codegen` -> `verify-refinement`
 //!
-//! # Commands (15 Total)
+//! # Commands (16 Total)
 //!
 //! | Group | Command | Role |
 //! | :--- | :--- | :--- |
 //! | Surface & IR | `fmt` | Canonical 4-space idempotent `.cir` formatter |
 //! | Surface & IR | `check` | Static dialect verification (`U`/`R`/`C`/`S`/`CS`) |
 //! | Surface & IR | `lower` | Emit lowered `concir-ir/2` JSON (`pn_req`, `pn_design`, `cs`) |
-//! | Surface & IR | `export-pn` | Export `unipn-ir/1` as JSON, DOT, or PNML with degradations |
+//! | Surface & IR | `export-pn` | Export `unipn-ir/1` as JSON, DOT, PNML, Tina, LoLA, Romeo, TAPAAL, or ORIS |
+//! | Verification | `analyze-pn` | Run UniPN P/T-semiflow invariants, DBM state-class analysis, and LPN backend |
 //! | Verification | `verify-req` | Verify requirement net `N_req` and deadlock freedom |
 //! | Verification | `verify-design` | Verify `N_design`, `N_req <= N_design` refinement, and design SMT |
 //! | Verification | `verify-domain` | Run SMT domain invariants across `InitState` and critical sections |
@@ -61,7 +62,8 @@ fn print_usage() {
            fmt <file.cir>\n\
            check <file.cir>\n\
            lower <file.cir> [--target req|design|all]\n\
-           export-pn <file.cir> [--format json|dot|pnml] [--profile pt|full] [--target req|design]\n\
+           export-pn <file.cir> [--format json|dot|pnml|tina|lola|romeo|tapaal|oris] [--profile pt|full] [--target req|design] [--with-meta]\n\
+           analyze-pn <file.cir> [--target req|design] [--mode invariants|timed|backend|all]\n\
            verify-req <file.cir>\n\
            verify-design <file.cir> [--solver auto|z3|cvc5]\n\
            verify-domain <file.cir> [--solver auto|z3|cvc5]\n\

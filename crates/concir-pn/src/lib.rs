@@ -1,6 +1,8 @@
-//! Unified Petri-net interchange IR (`unipn-ir/1`), cross-profile conversion,
-//! PNML/DOT interoperability, bounded state-space exploration, obligation checking,
-//! and unified stuttering refinement backed by `unipn`.
+//! Unified Petri-net interchange IR (`unipn-ir/1`), bidirectional bridge to
+//! `unipn::UniversalModel`, six external tool codecs (PNML, Tina, LoLA, Romeo,
+//! TAPAAL, ORIS), layered structural/timed/backend model-checking operators,
+//! bounded state-space exploration, obligation checking, and unified stuttering
+//! refinement backed by `unipn`.
 //!
 //! # Narrow Waist and Profile Lattice
 //!
@@ -13,6 +15,23 @@
 //!
 //! Each net carries a [`PnEnvelope`] holding projection rules (`AlphabetFilter`), state
 //! gluing invariants (`GluingRule`), an explicit `DegradationReport`, and a `SoundnessBoundary`.
+//!
+//! # `UniversalModel` Bridge and External Formats
+//!
+//! [`to_universal_model`] and [`from_universal_model`] translate bidirectionally between
+//! [`PnModule`] and `unipn::UniversalModel` while carrying [`UniversalProvenance`] so solver
+//! witnesses map back to ConcIR `ActionLabel`s and source `Location`s. [`export_external`] and
+//! [`import_external`] delegate to `unipn`'s six zero-dependency codecs (`Pnml`, `Tina`, `Lola`,
+//! `Romeo`, `Tapaal`, `Oris`), and [`export_pnml`] / [`import_pnml`] reuse `unipn::PnmlCodec`.
+//!
+//! # Layered Model-Checking Operators
+//!
+//! - [`analyze_structural_invariants`]: Farkas P-/T-semiflows, proven place bounds, and
+//!   structural conflict pairs via `unipn::analysis::invariants`.
+//! - [`analyze_timed_state_classes`]: dense-time DBM state-class graph reachability and deadlock
+//!   checking via `unipn::analysis::tpn` (compiled with `unipn`'s `timed` feature).
+//! - [`run_pn_backend`] / [`resolve_backend_witness`]: uniform `unipn::PnBackend` dispatch with
+//!   `IdMap -> Location` witness provenance resolution.
 //!
 //! # Explicit Degradation Contract
 //!
@@ -34,7 +53,9 @@
 pub mod convert;
 pub mod explore;
 pub mod model;
+pub mod operators;
 pub mod refine;
+pub mod universal;
 pub mod verify;
 
 pub use convert::{export_dot, export_pnml, import_pnml, strip_to_pt_profile};
@@ -45,5 +66,15 @@ pub use model::{
     AlphabetFilter, ArcDir, GluingRule, PlaceRole, PnArc, PnEnvelope, PnModule, PnPlace,
     PnTransition, PnUpdate, PnVarDecl, Profile, RwFootprint, UNIPN_IR_SCHEMA,
 };
+pub use operators::{
+    analyze_structural_invariants, analyze_timed_state_classes, resolve_backend_witness,
+    run_pn_backend, PSemiflowReport, ResolvedBackendReport, ResolvedWitnessStep,
+    StructuralInvariantReport, TSemiflowReport, TimedAnalysisReport,
+};
 pub use refine::{check_pn_refinement, RefinementConfig, RefinementReport, RefinementViolation};
+pub use universal::{
+    concir_approx_to_unipn, export_external, from_universal_model, import_external,
+    merge_unipn_degradations, to_universal_model, unipn_approx_to_concir, ExternalExport,
+    ExternalFormat, ExternalImport, UniversalProvenance,
+};
 pub use verify::{verify_pn_obligations, PnVerifyReport, RuleVerifyResult};

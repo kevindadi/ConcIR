@@ -11,8 +11,9 @@ use concir_dialects::{diff_requirements, ConcUnit};
 use concir_dsl::{format_unit, parse_str};
 use concir_passes::{extract_design_cs, lower_design_to_pn, lower_req_to_pn};
 use concir_pn::{
-    check_pn_refinement, explore_pn, export_dot, export_pnml, strip_to_pt_profile,
-    verify_pn_obligations, AlphabetFilter, ExplorationBounds, RefinementConfig,
+    check_pn_refinement, explore_pn, export_dot, export_external, export_pnml,
+    strip_to_pt_profile, verify_pn_obligations, AlphabetFilter, ExplorationBounds, ExternalFormat,
+    RefinementConfig,
 };
 use concir_repair::{repair_lock_order, AutoRepairOutcome, GateDecision, RepairSession};
 use concir_smt::{verify_domain_invariants, SolverKind};
@@ -23,6 +24,7 @@ pub fn dispatch(cmd: &str, args: &[String]) -> u8 {
         "check" => cmd_check(args),
         "lower" => crate::code_commands::cmd_lower(args),
         "export-pn" => cmd_export_pn(args),
+        "analyze-pn" => crate::code_commands::cmd_analyze_pn(args),
         "verify-req" => cmd_verify_req(args),
         "verify-design" => cmd_verify_design(args),
         "verify-domain" => cmd_verify_domain(args),
@@ -101,13 +103,16 @@ fn cmd_check(args: &[String]) -> u8 {
 
 fn cmd_export_pn(args: &[String]) -> u8 {
     let Some(path) = args.first() else {
-        eprintln!("usage: concir export-pn <file.cir> [--format json|dot|pnml] [--profile pt|full] [--target req|design]");
+        eprintln!(
+            "usage: concir export-pn <file.cir> [--format json|dot|pnml|tina|lola|romeo|tapaal|oris] [--profile pt|full] [--target req|design] [--with-meta]"
+        );
         return 2;
     };
     let Ok(unit) = load_unit(path) else { return 2 };
     let target = flag_value(args, "--target").unwrap_or("design");
     let format = flag_value(args, "--format").unwrap_or("json");
     let profile = flag_value(args, "--profile").unwrap_or("full");
+    let with_meta = args.iter().any(|a| a == "--with-meta");
 
     let raw_net = if target == "req" {
         let Some(spec) = unit.specs.first() else {
@@ -131,12 +136,48 @@ fn cmd_export_pn(args: &[String]) -> u8 {
         net = strip_to_pt_profile(&net);
     }
     match format {
-        "dot" => print!("{}", export_dot(&net)),
-        "pnml" => {
+        "json" => println!("{}", serde_json::to_string_pretty(&net).unwrap_or_default()),
+        "dot" => {
+            let dot = export_dot(&net);
+            if with_meta {
+                let bundle = serde_json::json!({
+                    "format": "dot",
+                    "content": dot,
+                    "degradations": net.envelope.degradations,
+                });
+                println!("{}", serde_json::to_string_pretty(&bundle).unwrap_or_default());
+            } else {
+                print!("{dot}");
+            }
+        }
+        "pnml" if !with_meta => {
             let (xml, _deg) = export_pnml(&net);
             print!("{xml}");
         }
-        _ => println!("{}", serde_json::to_string_pretty(&net).unwrap_or_default()),
+        other => {
+            let Some(ext_fmt) = ExternalFormat::parse(other) else {
+                eprintln!(
+                    "unsupported format '{other}' (expected json|dot|pnml|tina|lola|romeo|tapaal|oris)"
+                );
+                return 2;
+            };
+            match export_external(&net, ext_fmt) {
+                Ok(exported) => {
+                    if with_meta {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&exported).unwrap_or_default()
+                        );
+                    } else {
+                        print!("{}", exported.content);
+                    }
+                }
+                Err(diags) => {
+                    println!("{}", serde_json::to_string_pretty(&diags).unwrap_or_default());
+                    return 2;
+                }
+            }
+        }
     }
     0
 }

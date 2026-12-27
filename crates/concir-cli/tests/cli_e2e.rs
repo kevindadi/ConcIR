@@ -202,12 +202,59 @@ fn cli_v2_end_to_end_commands() {
         .unwrap();
     assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stdout));
 
-    // 13. mcp-schema -> 0 with 15 tools
+    // 13. mcp-schema -> 0 with 16 tools
     let out = Command::new(bin_path()).args(["mcp-schema"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let mcp: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(mcp["schema"], "concir-mcp-manifest/2");
-    assert_eq!(mcp["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(mcp["tools"].as_array().unwrap().len(), 16);
+
+    // 14. export-pn across external UniPN codecs + metadata + invalid format error
+    for fmt in ["tina", "romeo", "tapaal", "oris"] {
+        let out = Command::new(bin_path())
+            .args(["export-pn", &at, "--format", fmt])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "format={fmt}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.stdout.is_empty(), "empty output for format={fmt}");
+    }
+    let out = Command::new(bin_path())
+        .args(["export-pn", &at, "--format", "lola", "--with-meta"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let lola_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(lola_json["format"], "lola");
+    assert!(lola_json["id_map"].is_object());
+    assert!(lola_json["degradations"].is_object());
+
+    let out = Command::new(bin_path())
+        .args(["export-pn", &at, "--format", "unknown_fmt"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+
+    // 15. analyze-pn --mode all -> 3 (design has Data profile, so timed/backend report Unknown)
+    let out = Command::new(bin_path())
+        .args(["analyze-pn", &at, "--mode", "all"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let apn_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(apn_json["invariants"]["p_semiflows"].is_array());
+    assert!(apn_json["timed"].is_object());
+    assert!(apn_json["backend"].is_object());
 
     let _ = fs::remove_dir_all(&tmp);
 }

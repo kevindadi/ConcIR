@@ -3,7 +3,11 @@
 use std::fs;
 use std::path::Path;
 
+use concir_core::verdict::Verdict;
 use concir_passes::{extract_design_cs, lower_design_to_pn, lower_req_to_pn};
+use concir_pn::{
+    analyze_structural_invariants, analyze_timed_state_classes, run_pn_backend,
+};
 use concir_repair::{advise_from_json_report, analyze_rust_crate, verify_code_refinement};
 
 use crate::commands::{flag_value, load_unit, parse_solver, verdict_exit};
@@ -133,6 +137,92 @@ pub fn cmd_verify_refinement(args: &[String]) -> u8 {
     }
 }
 
+pub fn cmd_analyze_pn(args: &[String]) -> u8 {
+    let Some(path) = args.first() else {
+        eprintln!("usage: concir analyze-pn <file.cir> [--target req|design] [--mode invariants|timed|backend|all]");
+        return 2;
+    };
+    let Ok(unit) = load_unit(path) else { return 2 };
+    let target = flag_value(args, "--target").unwrap_or("design");
+    let mode = flag_value(args, "--mode").unwrap_or("all");
+    if !matches!(mode, "invariants" | "timed" | "backend" | "all") {
+        eprintln!("unsupported mode '{mode}' (expected invariants|timed|backend|all)");
+        return 2;
+    }
+
+    let raw_net = if target == "req" {
+        let Some(spec) = unit.specs.first() else {
+            eprintln!("no spec block in '{path}'");
+            return 2;
+        };
+        lower_req_to_pn(spec)
+    } else {
+        let Some(design) = unit.designs.first() else {
+            eprintln!("no design block in '{path}'");
+            return 2;
+        };
+        let refined = design.refines.as_ref().and_then(|p| unit.find_spec(p));
+        lower_design_to_pn(design, refined)
+    };
+    let Ok(net) = raw_net else {
+        eprintln!("failed lowering to pn");
+        return 2;
+    };
+
+    let invariants = if matches!(mode, "invariants" | "all") {
+        Some(analyze_structural_invariants(&net, 100_000))
+    } else {
+        None
+    };
+    let timed = if matches!(mode, "timed" | "all") {
+        Some(analyze_timed_state_classes(&net, 20_000))
+    } else {
+        None
+    };
+    let backend = if matches!(mode, "backend" | "all") {
+        Some(run_pn_backend(
+            &net,
+            &unipn::BuiltinLpnBackend::default(),
+            &unipn::QuerySpec::DeadlockFreedom,
+        ))
+    } else {
+        None
+    };
+
+    let mut code = 0u8;
+    if let Some(ref inv) = invariants
+        && !inv.complete
+    {
+        code = 3;
+    }
+    for v in [
+        timed.as_ref().map(|t| &t.verdict),
+        backend.as_ref().map(|b| &b.verdict),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match v {
+            Verdict::Fail { .. } => code = 1,
+            Verdict::Unknown { .. } if code == 0 => code = 3,
+            _ => {}
+        }
+    }
+
+    let bundle = serde_json::json!({
+        "target": target,
+        "mode": mode,
+        "invariants": invariants,
+        "timed": timed,
+        "backend": backend,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&bundle).unwrap_or_default()
+    );
+    code
+}
+
 pub fn cmd_mcp_schema() -> u8 {
     let manifest = serde_json::json!({
         "schema": "concir-mcp-manifest/2",
@@ -154,7 +244,8 @@ pub fn cmd_mcp_schema() -> u8 {
             { "name": "fmt", "args": ["<file.cir>"], "description": "Format .cir source canonically." },
             { "name": "check", "args": ["<file.cir>"], "description": "Run static dialect verification (C101-C501, R001-R007)." },
             { "name": "lower", "args": ["<file.cir>", "--target req|design|all"], "description": "Emit canonical lowered concir-ir/2 JSON (pn_req, pn_design, cs)." },
-            { "name": "export-pn", "args": ["<file.cir>", "--format json|dot|pnml", "--profile pt|full", "--target req|design"], "description": "Export unipn-ir/1 Petri net with explicit DegradationReport." },
+            { "name": "export-pn", "args": ["<file.cir>", "--format json|dot|pnml|tina|lola|romeo|tapaal|oris", "--profile pt|full", "--target req|design", "--with-meta"], "description": "Export unipn-ir/1 Petri net with explicit DegradationReport." },
+            { "name": "analyze-pn", "args": ["<file.cir>", "--target req|design", "--mode invariants|timed|backend|all"], "description": "Run UniPN structural P/T-semiflow invariants, dense-time DBM state-class analysis, and BuiltinLpnBackend checks." },
             { "name": "verify-req", "args": ["<file.cir>"], "description": "Verify requirement net N_req and deadlock freedom." },
             { "name": "verify-design", "args": ["<file.cir>", "--solver auto|z3|cvc5"], "description": "Verify N_design protocol, N_req <= N_design refinement, and design-time SMT." },
             { "name": "verify-domain", "args": ["<file.cir>", "--solver auto|z3|cvc5"], "description": "Prove domain invariants across InitState and critical-section exits via SMT." },
