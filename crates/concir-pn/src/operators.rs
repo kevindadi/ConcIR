@@ -14,7 +14,7 @@ use concir_core::verdict::{
 };
 use serde::{Deserialize, Serialize};
 use unipn::analysis::invariants::{
-    p_invariant_status, p_semiflows, t_semiflows, FarkasLimits, InvariantStatus,
+    p_semiflows, t_semiflows, FarkasLimits, InvariantStatus,
 };
 use unipn::analysis::tpn::{state_class_graph, TpnSemantics};
 use unipn::analysis::{conflict_sets, find_deadlocks, AnalysisConfig, SearchStrategy};
@@ -143,24 +143,26 @@ pub fn analyze_structural_invariants(net: &PnModule, max_rows: usize) -> Structu
         Ok(flows) => {
             for flow in flows {
                 let initial_sum = flow.weighted_sum(&model.initial);
-                let (status, holds_structurally) =
-                    match p_invariant_status(&model.net, &flow, &model.initial) {
-                        InvariantStatus::Holds => ("holds".to_string(), true),
-                        InvariantStatus::CapacityUnproven(places) => {
-                            let all_reject = places.iter().all(|&pid| {
-                                model
-                                    .net
-                                    .place(pid)
-                                    .is_some_and(|p| p.kind.capacity_policy == CapacityPolicy::Reject)
-                            });
-                            if all_reject {
-                                ("holds_under_reject_capacity".to_string(), true)
-                            } else {
-                                ("capacity_unproven".to_string(), false)
-                            }
+                let (status, holds_structurally) = match model.p_invariant_status(&flow) {
+                    InvariantStatus::Holds => ("holds".to_string(), true),
+                    InvariantStatus::CapacityUnproven(places) => {
+                        let all_reject = places.iter().all(|&pid| {
+                            model
+                                .net
+                                .place(pid)
+                                .is_some_and(|p| p.kind.capacity_policy == CapacityPolicy::Reject)
+                        });
+                        if all_reject {
+                            ("holds_under_reject_capacity".to_string(), true)
+                        } else {
+                            ("capacity_unproven".to_string(), false)
                         }
-                        InvariantStatus::ResetInSupport(_) => ("reset_in_support".to_string(), false),
-                    };
+                    }
+                    InvariantStatus::ResetInSupport(_) => ("reset_in_support".to_string(), false),
+                    InvariantStatus::NonUniformArcInSupport(_) => {
+                        ("non_uniform_arc_in_support".to_string(), false)
+                    }
+                };
 
                 let terms: Vec<(String, u64)> = flow
                     .iter()
