@@ -65,8 +65,9 @@ pub fn lower_req_to_pn(spec: &SpecDecl) -> Result<PnModule, Vec<Diagnostic>> {
         }
 
         for (idx, rule) in role.rules.iter().enumerate() {
-            let mut updates = Vec::new();
-            let mut label = ActionLabel::Tau;
+            let mut env: BTreeMap<String, concir_core::expr::CoreExpr> = BTreeMap::new();
+            let mut pending_updates: BTreeMap<String, concir_core::expr::CoreExpr> =
+                BTreeMap::new();
             let mut reads = Vec::new();
             let mut writes = Vec::new();
             if let Some(g) = &rule.guard {
@@ -76,6 +77,16 @@ pub fn lower_req_to_pn(spec: &SpecDecl) -> Result<PnModule, Vec<Diagnostic>> {
                     }
                 }
             }
+            let emit_count = rule
+                .body
+                .iter()
+                .filter(|s| matches!(s, RuleStmt::Emit { .. }))
+                .count();
+            let mut cur_pid = place_of[rule.from.as_str()];
+            let end_pid = place_of[rule.to.as_str()];
+            let mut emitted_so_far = 0usize;
+            let mut is_first_seg = true;
+
             for st in &rule.body {
                 match st {
                     RuleStmt::Assign { target, expr, .. } => {
@@ -87,28 +98,84 @@ pub fn lower_req_to_pn(spec: &SpecDecl) -> Result<PnModule, Vec<Diagnostic>> {
                         if !writes.contains(target) {
                             writes.push(target.clone());
                         }
-                        updates.push(PnUpdate {
-                            target: target.clone(),
-                            expr: expr.clone(),
-                        });
+                        let rhs = subst_req_expr(expr, &env);
+                        env.insert(target.clone(), rhs.clone());
+                        pending_updates.insert(target.clone(), rhs);
                     }
-                    RuleStmt::Emit { milestone, .. } => {
-                        label = ActionLabel::Milestone(milestone.clone());
+                    RuleStmt::Emit { milestone, loc } => {
+                        emitted_so_far += 1;
+                        let is_last = emitted_so_far == emit_count;
+                        let next_pid = if is_last {
+                            end_pid
+                        } else {
+                            net.add_place(
+                                format!("{}::r{idx}_mid_{emitted_so_far}", role.name),
+                                PlaceRole::Control,
+                                Some(role.name.clone()),
+                                0,
+                                None,
+                                loc.clone(),
+                            )
+                        };
+                        let updates: Vec<PnUpdate> = pending_updates
+                            .iter()
+                            .map(|(k, e)| PnUpdate {
+                                target: k.clone(),
+                                expr: e.clone(),
+                            })
+                            .collect();
+                        pending_updates.clear();
+                        env.clear();
+                        let guard = if is_first_seg { rule.guard.clone() } else { None };
+                        is_first_seg = false;
+                        let tr_name = if emit_count <= 1 {
+                            format!("{}::r{idx}_{}_{}", role.name, rule.from, rule.to)
+                        } else {
+                            format!(
+                                "{}::r{idx}_{}_{}_e{emitted_so_far}",
+                                role.name, rule.from, rule.to
+                            )
+                        };
+                        let tid = net.add_transition(
+                            tr_name,
+                            ActionLabel::Milestone(milestone.clone()),
+                            guard,
+                            updates,
+                            RwFootprint {
+                                reads: std::mem::take(&mut reads),
+                                writes: std::mem::take(&mut writes),
+                            },
+                            Location::fuse(role.loc.clone(), rule.loc.clone()),
+                        );
+                        net.add_arc(cur_pid, tid, ArcDir::In, 1);
+                        net.add_arc(next_pid, tid, ArcDir::Out, 1);
+                        cur_pid = next_pid;
                     }
                 }
             }
-            let tid = net.add_transition(
-                format!("{}::r{idx}_{}_{}", role.name, rule.from, rule.to),
-                label,
-                rule.guard.clone(),
-                updates,
-                RwFootprint { reads, writes },
-                Location::fuse(role.loc.clone(), rule.loc.clone()),
-            );
-            let from_pid = place_of[rule.from.as_str()];
-            let to_pid = place_of[rule.to.as_str()];
-            net.add_arc(from_pid, tid, ArcDir::In, 1);
-            net.add_arc(to_pid, tid, ArcDir::Out, 1);
+
+            if emit_count == 0 || !pending_updates.is_empty() {
+                let updates: Vec<PnUpdate> = pending_updates
+                    .into_iter()
+                    .map(|(k, e)| PnUpdate { target: k, expr: e })
+                    .collect();
+                let guard = if is_first_seg { rule.guard.clone() } else { None };
+                let tr_name = if emit_count == 0 {
+                    format!("{}::r{idx}_{}_{}", role.name, rule.from, rule.to)
+                } else {
+                    format!("{}::r{idx}_{}_{}_tail", role.name, rule.from, rule.to)
+                };
+                let tid = net.add_transition(
+                    tr_name,
+                    ActionLabel::Tau,
+                    guard,
+                    updates,
+                    RwFootprint { reads, writes },
+                    Location::fuse(role.loc.clone(), rule.loc.clone()),
+                );
+                net.add_arc(cur_pid, tid, ArcDir::In, 1);
+                net.add_arc(end_pid, tid, ArcDir::Out, 1);
+            }
         }
     }
 
@@ -117,4 +184,47 @@ pub fn lower_req_to_pn(spec: &SpecDecl) -> Result<PnModule, Vec<Diagnostic>> {
         return Err(post);
     }
     Ok(net)
+}
+
+fn subst_req_expr(
+    expr: &concir_core::expr::CoreExpr,
+    env: &BTreeMap<String, concir_core::expr::CoreExpr>,
+) -> concir_core::expr::CoreExpr {
+    use concir_core::expr::CoreExpr;
+    match expr {
+        CoreExpr::Ident(n) => env.get(n).cloned().unwrap_or_else(|| expr.clone()),
+        CoreExpr::Unary { op, operand } => CoreExpr::Unary {
+            op: *op,
+            operand: Box::new(subst_req_expr(operand, env)),
+        },
+        CoreExpr::Binary { op, lhs, rhs } => CoreExpr::Binary {
+            op: *op,
+            lhs: Box::new(subst_req_expr(lhs, env)),
+            rhs: Box::new(subst_req_expr(rhs, env)),
+        },
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => CoreExpr::If {
+            cond: Box::new(subst_req_expr(cond, env)),
+            then_br: Box::new(subst_req_expr(then_br, env)),
+            else_br: Box::new(subst_req_expr(else_br, env)),
+        },
+        CoreExpr::Builtin { func, args } => CoreExpr::Builtin {
+            func: *func,
+            args: args.iter().map(|a| subst_req_expr(a, env)).collect(),
+        },
+        CoreExpr::StructLit { fields } => CoreExpr::StructLit {
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), subst_req_expr(v, env)))
+                .collect(),
+        },
+        CoreExpr::Field { base, field } => CoreExpr::Field {
+            base: Box::new(subst_req_expr(base, env)),
+            field: field.clone(),
+        },
+        other => other.clone(),
+    }
 }

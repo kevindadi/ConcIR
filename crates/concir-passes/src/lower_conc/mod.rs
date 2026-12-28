@@ -41,11 +41,14 @@ struct ConcLowerer {
     sem_places: BTreeMap<String, usize>,
     chan_places: BTreeMap<String, usize>,
     modeled_vars: BTreeSet<String>,
+    enum_variants: BTreeSet<String>,
+    observed_atomics: BTreeSet<String>,
     condvar_waits: BTreeMap<String, Vec<(usize, usize)>>, // cv -> [(wait_pid, reacquire_pid)]
     condvar_locks: BTreeMap<String, String>,
     pending_notifies: Vec<PendingNotify>,
     task_ends: BTreeMap<String, (usize, usize)>, // task_name -> (start_pid, end_pid)
     task_bounds: BTreeMap<String, usize>,
+    spawned_handles: BTreeMap<String, String>, // handle_var -> task_name
     step_seq: usize,
 }
 
@@ -68,11 +71,14 @@ pub fn lower_design_to_pn(
         sem_places: BTreeMap::new(),
         chan_places: BTreeMap::new(),
         modeled_vars: BTreeSet::new(),
+        enum_variants: BTreeSet::new(),
+        observed_atomics: collect_observed_atomics(design),
         condvar_waits: BTreeMap::new(),
         condvar_locks: BTreeMap::new(),
         pending_notifies: Vec::new(),
         task_ends: BTreeMap::new(),
         task_bounds: BTreeMap::new(),
+        spawned_handles: BTreeMap::new(),
         step_seq: 0,
     };
 
@@ -80,18 +86,7 @@ pub fn lower_design_to_pn(
         lowerer.net.declared_milestones = spec.milestones.iter().map(|m| m.name.clone()).collect();
     }
     for glue in &design.glues {
-        if let CoreExpr::Binary {
-            op: BinaryOp::Eq,
-            lhs,
-            rhs,
-        } = &glue.expr
-        {
-            lowerer.net.envelope.gluing.push(GluingRule {
-                abstract_expr: (**lhs).clone(),
-                concrete_expr: (**rhs).clone(),
-                loc: glue.loc.clone(),
-            });
-        }
+        push_glue_rules(&mut lowerer.net.envelope.gluing, &glue.expr, &glue.loc);
     }
 
     // 1. Register resources.
@@ -111,6 +106,7 @@ pub fn lower_design_to_pn(
                     if f.ty.is_modeled_default() {
                         let key = format!("{}.{}", res.name, f.name);
                         let init = f.init.clone().unwrap_or_else(|| default_expr(&f.ty));
+                        collect_enum_variants(&f.ty, &mut lowerer.enum_variants);
                         lowerer.net.add_var(key.clone(), f.ty.clone(), init, f.loc.clone());
                         lowerer.modeled_vars.insert(key);
                     }
@@ -132,6 +128,7 @@ pub fn lower_design_to_pn(
                     if f.ty.is_modeled_default() {
                         let key = format!("{}.{}", res.name, f.name);
                         let init = f.init.clone().unwrap_or_else(|| default_expr(&f.ty));
+                        collect_enum_variants(&f.ty, &mut lowerer.enum_variants);
                         lowerer.net.add_var(key.clone(), f.ty.clone(), init, f.loc.clone());
                         lowerer.modeled_vars.insert(key);
                     }
@@ -144,13 +141,19 @@ pub fn lower_design_to_pn(
                 lowerer.condvar_waits.entry(res.name.clone()).or_default();
             }
             ResourceKind::Channel { capacity, .. } => {
-                let cap = (*capacity).max(1);
+                if *capacity == 0 {
+                    return Err(vec![Diagnostic::error(
+                        "C102",
+                        format!("channel '{}' must have capacity >= 1", res.name),
+                        res.loc.clone(),
+                    )]);
+                }
                 let pid = lowerer.net.add_place(
                     res.name.clone(),
                     PlaceRole::Channel,
                     None,
                     0,
-                    Some(cap),
+                    Some(*capacity),
                     res.loc.clone(),
                 );
                 lowerer.chan_places.insert(res.name.clone(), pid);
@@ -168,6 +171,7 @@ pub fn lower_design_to_pn(
             }
             ResourceKind::Atomic { ty, init } | ResourceKind::Var { ty, init } => {
                 if ty.is_modeled_default() {
+                    collect_enum_variants(ty, &mut lowerer.enum_variants);
                     lowerer
                         .net
                         .add_var(res.name.clone(), ty.clone(), init.clone(), res.loc.clone());
@@ -233,38 +237,41 @@ pub fn lower_design_to_pn(
         }
     }
 
-    // 4. Lower entry task (or seed non-scoped tasks directly if no entry exists).
-    let entry_task: Option<&TaskDecl> = design.tasks.iter().find(|t| t.is_entry);
-    if let Some(entry) = entry_task {
-        let entry_start = lowerer.net.add_place(
-            format!("{}::start", entry.name),
-            PlaceRole::Control,
-            Some(entry.name.clone()),
-            1,
-            None,
-            entry.loc.clone(),
-        );
-        let entry_end = lowerer.net.add_place(
-            format!("{}::end", entry.name),
-            PlaceRole::ControlEnd,
-            Some(entry.name.clone()),
-            0,
-            None,
-            entry.loc.clone(),
-        );
-        let mut locks = Vec::new();
-        let exit_pid = lowerer.lower_block(&entry.name, &entry.body, entry_start, entry_end, &mut locks);
-        if exit_pid != entry_end {
-            let tid = lowerer.new_tr(
-                &entry.name,
-                "finish",
-                ActionLabel::FnComplete(entry.name.clone()),
+    // 4. Lower ALL entry tasks (or seed non-entry tasks directly if no entry exists).
+    let entry_tasks: Vec<&TaskDecl> = design.tasks.iter().filter(|t| t.is_entry).collect();
+    if !entry_tasks.is_empty() {
+        for entry in entry_tasks {
+            let entry_start = lowerer.net.add_place(
+                format!("{}::start", entry.name),
+                PlaceRole::Control,
+                Some(entry.name.clone()),
+                entry.bound.unwrap_or(1),
                 None,
-                Vec::new(),
                 entry.loc.clone(),
             );
-            lowerer.net.add_arc(exit_pid, tid, ArcDir::In, 1);
-            lowerer.net.add_arc(entry_end, tid, ArcDir::Out, 1);
+            let entry_end = lowerer.net.add_place(
+                format!("{}::end", entry.name),
+                PlaceRole::ControlEnd,
+                Some(entry.name.clone()),
+                0,
+                None,
+                entry.loc.clone(),
+            );
+            let mut locks = Vec::new();
+            let exit_pid =
+                lowerer.lower_block(&entry.name, &entry.body, entry_start, entry_end, &mut locks);
+            if exit_pid != entry_end {
+                let tid = lowerer.new_tr(
+                    &entry.name,
+                    "finish",
+                    ActionLabel::FnComplete(entry.name.clone()),
+                    None,
+                    Vec::new(),
+                    entry.loc.clone(),
+                );
+                lowerer.net.add_arc(exit_pid, tid, ArcDir::In, 1);
+                lowerer.net.add_arc(entry_end, tid, ArcDir::Out, 1);
+            }
         }
     } else {
         for task in &design.tasks {
@@ -353,6 +360,7 @@ impl ConcLowerer {
         for root in expr.referenced_roots() {
             if !field_roots.contains(&root)
                 && !self.modeled_vars.contains(&root)
+                && !self.enum_variants.contains(&root)
                 && !self.lock_places.contains_key(&root)
                 && !self.chan_places.contains_key(&root)
             {
@@ -362,6 +370,190 @@ impl ConcLowerer {
         true
     }
 
+    fn push_incomplete(&mut self, detail: impl Into<String>, loc: Location) {
+        let msg = detail.into();
+        self.net
+            .envelope
+            .degradations
+            .push("lower_design_to_pn", ApproximationKind::Incomplete, msg.clone(), loc.clone());
+        self.net
+            .envelope
+            .soundness_boundary
+            .push_reason("unmodeled_construct", msg, loc);
+    }
+}
+
+fn push_glue_rules(out: &mut Vec<GluingRule>, expr: &CoreExpr, loc: &Location) {
+    match expr {
+        CoreExpr::Binary {
+            op: BinaryOp::And,
+            lhs,
+            rhs,
+        } => {
+            push_glue_rules(out, lhs, loc);
+            push_glue_rules(out, rhs, loc);
+        }
+        CoreExpr::Binary {
+            op: BinaryOp::Eq,
+            lhs,
+            rhs,
+        } => {
+            out.push(GluingRule {
+                abstract_expr: (**lhs).clone(),
+                concrete_expr: (**rhs).clone(),
+                loc: loc.clone(),
+            });
+        }
+        other => {
+            out.push(GluingRule {
+                abstract_expr: other.clone(),
+                concrete_expr: CoreExpr::Lit(Literal::Bool(true)),
+                loc: loc.clone(),
+            });
+        }
+    }
+}
+
+fn collect_enum_variants(ty: &Type, out: &mut BTreeSet<String>) {
+    match ty {
+        Type::Enum { variants } => {
+            for v in variants {
+                out.insert(v.clone());
+            }
+        }
+        Type::Struct { fields } => {
+            for t in fields.values() {
+                collect_enum_variants(t, out);
+            }
+        }
+        Type::Array { elem, .. } => collect_enum_variants(elem, out),
+        _ => {}
+    }
+}
+
+fn collect_observed_atomics(design: &DesignDecl) -> BTreeSet<String> {
+    let atomics: BTreeSet<String> = design
+        .resources
+        .iter()
+        .filter(|r| matches!(r.kind, ResourceKind::Atomic { .. }))
+        .map(|r| r.name.clone())
+        .collect();
+    let mut observed = BTreeSet::new();
+    let mut mark_expr = |e: &CoreExpr| {
+        for r in e.referenced_roots() {
+            if atomics.contains(&r) {
+                observed.insert(r);
+            }
+        }
+    };
+    for g in &design.glues {
+        mark_expr(&g.expr);
+    }
+    for vb in &design.verifies {
+        for rule in &vb.rules {
+            if let Some(e) = match &rule.kind {
+                concir_dialects::spec::VerifyRuleKind::Invariant { expr, .. }
+                | concir_dialects::spec::VerifyRuleKind::Bounds { expr, .. }
+                | concir_dialects::spec::VerifyRuleKind::Conserves { expr, .. }
+                | concir_dialects::spec::VerifyRuleKind::Monotonic { expr, .. } => Some(expr),
+                _ => None,
+            } {
+                mark_expr(e);
+            }
+        }
+    }
+    for task in &design.tasks {
+        scan_block_observed_atomics(&task.body, &atomics, &mut observed);
+    }
+    for func in &design.functions {
+        match &func.body {
+            concir_dialects::conc::FnBody::Block(b) => {
+                scan_block_observed_atomics(b, &atomics, &mut observed);
+            }
+            concir_dialects::conc::FnBody::Hole(h) => {
+                if let Some(b) = &h.modeled_body {
+                    scan_block_observed_atomics(b, &atomics, &mut observed);
+                }
+            }
+        }
+    }
+    observed
+}
+
+fn scan_block_observed_atomics(
+    block: &Block,
+    atomics: &BTreeSet<String>,
+    observed: &mut BTreeSet<String>,
+) {
+    let mark = |e: &CoreExpr, obs: &mut BTreeSet<String>| {
+        for r in e.referenced_roots() {
+            if atomics.contains(&r) {
+                obs.insert(r);
+            }
+        }
+    };
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                mark(cond, observed);
+                scan_block_observed_atomics(then_body, atomics, observed);
+                if let Some(eb) = else_body {
+                    scan_block_observed_atomics(eb, atomics, observed);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                mark(cond, observed);
+                scan_block_observed_atomics(body, atomics, observed);
+            }
+            Stmt::WaitWhile { cond, body, .. } => {
+                mark(cond, observed);
+                if let Some(b) = body {
+                    scan_block_observed_atomics(b, atomics, observed);
+                }
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                mark(scrutinee, observed);
+                for arm in arms {
+                    scan_block_observed_atomics(&arm.body, atomics, observed);
+                }
+            }
+            Stmt::Select { arms, .. } => {
+                for arm in arms {
+                    match arm {
+                        SelectArm::Wait { cond, body, .. } => {
+                            mark(cond, observed);
+                            scan_block_observed_atomics(body, atomics, observed);
+                        }
+                        SelectArm::Recv { body, .. }
+                        | SelectArm::Acquire { body, .. }
+                        | SelectArm::Default { body, .. } => {
+                            scan_block_observed_atomics(body, atomics, observed);
+                        }
+                    }
+                }
+            }
+            Stmt::Lock { body, .. } => scan_block_observed_atomics(body, atomics, observed),
+            Stmt::Hole(h) => {
+                if let Some(b) = &h.modeled_body {
+                    scan_block_observed_atomics(b, atomics, observed);
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                if !atomics.contains(&target.to_string()) {
+                    mark(value, observed);
+                }
+            }
+            Stmt::Send { value, .. } => mark(value, observed),
+            _ => {}
+        }
+    }
 }
 
 mod stmt;
