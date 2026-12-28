@@ -68,7 +68,7 @@ cargo run -p concir-cli -- mcp-schema
 | Group | Commands |
 | :--- | :--- |
 | Surface & IR | `fmt`, `check`, `lower`, `export-pn` |
-| Formal Verification | `analyze-pn`, `verify-req`, `verify-design`, `verify-domain` |
+| Formal Verification | `analyze-pn` (`--mode invariants\|timed\|timed-higher-order\|backend\|por\|reduce\|all`, `--backend auto\|lpn\|higher-order`), `verify-req` (`--por`), `verify-design` (`--por`), `verify-domain` |
 | Repair & Preservation | `repair-auto`, `advise`, `validate-patch`, `diff-requirements` |
 | Prompt & MIR Audit | `prompt`, `analyze-crate`, `verify-refinement` |
 | Integration | `bench`, `mcp-schema` (`concir-mcp-manifest/2`) |

@@ -38,8 +38,8 @@ Windows PowerShell (`scripts/remote-run.ps1`):
 # Run UniPN tests with all features
 .\scripts\remote-run.ps1 -Scenario unipn-test
 
-# Run a UniPN fuzz target for 120 seconds and pull artifacts if needed
-.\scripts\remote-run.ps1 -Scenario unipn-fuzz -ExtraArgs @("roundtrip_json", "120") -Pull "third_party/UniPN/fuzz/artifacts"
+# Run a UniPN v0.5.0 fuzz target (`fuzz_schema_generics`, `fuzz_universal_engines`, `roundtrip_json`) for 120 seconds and pull artifacts if needed
+.\scripts\remote-run.ps1 -Scenario unipn-fuzz -ExtraArgs @("fuzz_schema_generics", "120") -Pull "third_party/UniPN/fuzz/artifacts"
 
 # Run an arbitrary command without flushing
 .\scripts\remote-run.ps1 -Scenario exec -NoSync -Command "nproc && z3 --version"

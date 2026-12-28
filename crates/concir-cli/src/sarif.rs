@@ -645,6 +645,8 @@ pub fn from_analyze_pn(
     invariants: Option<&StructuralInvariantReport>,
     timed: Option<&TimedAnalysisReport>,
     backend: Option<&ResolvedBackendReport>,
+    por: Option<&crate::code_commands::PorAnalyzeSummary>,
+    reduce: Option<&crate::code_commands::ReduceAnalyzeSummary>,
     spec_uri: &str,
 ) -> Value {
     let mut results = Vec::new();
@@ -723,14 +725,55 @@ pub fn from_analyze_pn(
             ));
         }
     }
+    if let Some(p) = por {
+        if !p.deadlock_states.is_empty() {
+            results.push(make_result(
+                "concir/protocol",
+                "error",
+                &format!(
+                    "POR exploration found {} reachable deadlock state(s): {:?}",
+                    p.deadlock_states.len(),
+                    p.deadlock_states
+                ),
+                &Location::Unknown,
+                Some(spec_uri),
+                spec_uri,
+                None,
+                None,
+            ));
+        } else if !p.complete {
+            merge_boundary(&mut boundary, &p.boundary);
+            if boundary.complete {
+                boundary.push_reason(
+                    "por_incomplete",
+                    "POR exploration soundness boundary was incomplete",
+                    Location::Unknown,
+                );
+            }
+            results.push(make_result(
+                "concir/soundness-boundary",
+                "warning",
+                "POR exploration was incomplete",
+                &Location::Unknown,
+                Some(spec_uri),
+                spec_uri,
+                None,
+                Some(json!({ "soundness_boundary": p.boundary })),
+            ));
+        }
+    }
 
-    wrap_sarif(
-        standard_rules(),
-        results,
-        json!({
-            "target": target,
-            "soundness_boundary": boundary,
-            "degradations": degradations,
-        }),
-    )
+    let mut props = json!({
+        "target": target,
+        "soundness_boundary": boundary,
+        "degradations": degradations,
+    });
+    if let Some(p) = por {
+        props["por"] = json!(p);
+    }
+    if let Some(r) = reduce {
+        props["reduce"] = json!(r);
+    }
+
+    wrap_sarif(standard_rules(), results, props)
 }

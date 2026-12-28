@@ -14,9 +14,9 @@
 //! | Surface & IR | `check` | Static dialect verification (`U`/`R`/`C`/`S`/`CS`) |
 //! | Surface & IR | `lower` | Emit lowered `concir-ir/2` JSON (`pn_req`, `pn_design`, `cs`) |
 //! | Surface & IR | `export-pn` | Export `unipn-ir/1` as JSON, `unipn-json` (`unipn-model/3`), DOT, PNML, Tina, LoLA, Romeo, TAPAAL, or ORIS |
-//! | Verification | `analyze-pn` | Run UniPN P/T-semiflow invariants, DBM state-class analysis, and LPN backend (json/sarif) |
-//! | Verification | `verify-req` | Verify requirement net `N_req` and deadlock freedom |
-//! | Verification | `verify-design` | Verify `N_design`, `N_req <= N_design` refinement, and design SMT (json/sarif) |
+//! | Verification | `analyze-pn` | Run UniPN P/T-semiflow invariants, pure/joint DBM state-class analysis, backend dispatch, POR, and structural reduction (json/sarif) |
+//! | Verification | `verify-req` | Verify requirement net `N_req` and deadlock freedom (optional `--por`) |
+//! | Verification | `verify-design` | Verify `N_design` (optional `--por`), `N_req <= N_design` refinement, and design SMT (json/sarif) |
 //! | Verification | `verify-domain` | Run SMT domain invariants across `InitState` and critical sections |
 //! | Repair | `repair-auto` | Run Loop 0 deterministic ABBA lock-order repair |
 //! | Repair | `advise` | Compress failure JSON into `concir-repair-advice/2` (JSON/Markdown) |
@@ -66,9 +66,9 @@ fn print_usage() {
            check <file.cir>\n\
            lower <file.cir> [--target req|design|all]\n\
            export-pn <file.cir> [--format json|unipn-json|dot|pnml|tina|lola|romeo|tapaal|oris] [--profile pt|full] [--target req|design] [--with-meta]\n\
-           analyze-pn <file.cir> [--target req|design] [--mode invariants|timed|backend|all] [--format json|sarif]\n\
-           verify-req <file.cir>\n\
-           verify-design <file.cir> [--solver auto|z3|cvc5] [--format json|sarif]\n\
+           analyze-pn <file.cir> [--target req|design] [--mode invariants|timed|timed-higher-order|backend|por|reduce|all] [--backend auto|lpn|higher-order] [--format json|sarif]\n\
+           verify-req <file.cir> [--por]\n\
+           verify-design <file.cir> [--solver auto|z3|cvc5] [--por] [--format json|sarif]\n\
            verify-domain <file.cir> [--solver auto|z3|cvc5]\n\
            repair-auto <file.cir>\n\
            advise <report.json> --baseline <base.cir> [--format json|markdown]\n\

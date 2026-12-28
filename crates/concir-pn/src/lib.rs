@@ -69,17 +69,18 @@ pub use model::{
 };
 pub use operators::{
     analyze_structural_invariants, analyze_timed_higher_order, analyze_timed_state_classes,
-    concir_allowed_terminal_places, concir_deadlock_query, resolve_backend_witness,
-    run_pn_backend, PSemiflowReport, ResolvedBackendReport, ResolvedWitnessStep,
-    StructuralInvariantReport, TSemiflowReport, TimedAnalysisReport,
+    concir_allowed_terminal_places, concir_deadlock_query, concir_higher_order_backend,
+    resolve_backend_witness, run_pn_backend, PSemiflowReport, ResolvedBackendReport,
+    ResolvedWitnessStep, StructuralInvariantReport, TSemiflowReport, TimedAnalysisReport,
 };
 pub use refine::{check_pn_refinement, RefinementConfig, RefinementReport, RefinementViolation};
 pub use schema::{
-    concir_preserved_set, concir_visible_for_vars, concir_visible_transitions,
-    explore_pn_with_por, lift_core_bool_expr, lift_core_expr, lift_core_updates,
-    reduce_concir_net, ConcirBuiltinIndependence, ConcirGuard, ConcirGuardCtx, ConcirNet,
-    ConcirNetSchema, ConcirPlaceMeta, ConcirStepEvent, ConcirTimedSchema, ConcirTransitionMeta,
-    ConcirTransitionSystem, ConcirUpdate, ConcirUpdateCtx, ConcirUpdateError,
+    concir_por_visible_for_blocks, concir_preserved_set, concir_visible_for_vars,
+    concir_visible_transitions, explore_pn_with_por, lift_core_bool_expr, lift_core_expr,
+    lift_core_updates, reduce_concir_net, ConcirBuiltinIndependence, ConcirGuard, ConcirGuardCtx,
+    ConcirNet, ConcirNetSchema, ConcirPlaceMeta, ConcirStepEvent, ConcirTimedSchema,
+    ConcirTransitionMeta, ConcirTransitionSystem, ConcirUpdate, ConcirUpdateCtx,
+    ConcirUpdateError,
 };
 pub use universal::{
     concir_approx_to_unipn, export_external, from_universal_model, import_external,

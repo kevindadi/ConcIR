@@ -22,6 +22,7 @@ use concir_core::interfaces::ActionLabel;
 use concir_core::loc::Location;
 use concir_core::ty::Type;
 use concir_core::verdict::{ApproximationKind, DegradationReport};
+use concir_dialects::spec::{FairnessSpec, TemporalFormula, VerifyBlock, VerifyRuleKind};
 use serde::{Deserialize, Serialize};
 use unipn::analysis::{
     AnalysisConfig, DataVarIndependence, DuplicateSilentNetTransitionRule,
@@ -1464,6 +1465,264 @@ pub fn concir_visible_transitions(
         }
     }
     visible
+}
+
+fn formula_uses_next(f: &TemporalFormula) -> bool {
+    match f {
+        TemporalFormula::X(_) => true,
+        TemporalFormula::Atom(_) => false,
+        TemporalFormula::Not(a)
+        | TemporalFormula::AG(a)
+        | TemporalFormula::AF(a)
+        | TemporalFormula::AX(a)
+        | TemporalFormula::EG(a)
+        | TemporalFormula::EF(a)
+        | TemporalFormula::EX(a)
+        | TemporalFormula::G(a)
+        | TemporalFormula::F(a) => formula_uses_next(a),
+        TemporalFormula::And(args) | TemporalFormula::Or(args) => {
+            args.iter().any(formula_uses_next)
+        }
+        TemporalFormula::Implies { lhs, rhs }
+        | TemporalFormula::AU { lhs, rhs }
+        | TemporalFormula::EU { lhs, rhs }
+        | TemporalFormula::U { lhs, rhs }
+        | TemporalFormula::W { lhs, rhs } => formula_uses_next(lhs) || formula_uses_next(rhs),
+    }
+}
+
+fn collect_formula_exprs(f: &TemporalFormula, out: &mut Vec<CoreExpr>) {
+    match f {
+        TemporalFormula::Atom(e) => out.push(e.clone()),
+        TemporalFormula::Not(a)
+        | TemporalFormula::AG(a)
+        | TemporalFormula::AF(a)
+        | TemporalFormula::AX(a)
+        | TemporalFormula::EG(a)
+        | TemporalFormula::EF(a)
+        | TemporalFormula::EX(a)
+        | TemporalFormula::G(a)
+        | TemporalFormula::F(a)
+        | TemporalFormula::X(a) => collect_formula_exprs(a, out),
+        TemporalFormula::And(args) | TemporalFormula::Or(args) => {
+            for a in args {
+                collect_formula_exprs(a, out);
+            }
+        }
+        TemporalFormula::Implies { lhs, rhs }
+        | TemporalFormula::AU { lhs, rhs }
+        | TemporalFormula::EU { lhs, rhs }
+        | TemporalFormula::U { lhs, rhs }
+        | TemporalFormula::W { lhs, rhs } => {
+            collect_formula_exprs(lhs, out);
+            collect_formula_exprs(rhs, out);
+        }
+    }
+}
+
+fn qualify_single_scope(expr: &CoreExpr, scope: &[String], vars: &[PnVarDecl]) -> CoreExpr {
+    if scope.len() != 1 {
+        return expr.clone();
+    }
+    let lock = &scope[0];
+    let prefix = format!("{lock}.");
+    let fields: BTreeSet<String> = vars
+        .iter()
+        .filter_map(|v| v.name.strip_prefix(&prefix).map(ToString::to_string))
+        .collect();
+    if fields.is_empty() {
+        return expr.clone();
+    }
+    qualify_scope_rec(expr, lock, &fields)
+}
+
+fn qualify_scope_rec(expr: &CoreExpr, lock: &str, fields: &BTreeSet<String>) -> CoreExpr {
+    match expr {
+        CoreExpr::Ident(n) if fields.contains(n) => CoreExpr::Field {
+            base: Box::new(CoreExpr::Ident(lock.to_string())),
+            field: n.clone(),
+        },
+        CoreExpr::Unary { op, operand } => CoreExpr::Unary {
+            op: *op,
+            operand: Box::new(qualify_scope_rec(operand, lock, fields)),
+        },
+        CoreExpr::Binary { op, lhs, rhs } => CoreExpr::Binary {
+            op: *op,
+            lhs: Box::new(qualify_scope_rec(lhs, lock, fields)),
+            rhs: Box::new(qualify_scope_rec(rhs, lock, fields)),
+        },
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => CoreExpr::If {
+            cond: Box::new(qualify_scope_rec(cond, lock, fields)),
+            then_br: Box::new(qualify_scope_rec(then_br, lock, fields)),
+            else_br: Box::new(qualify_scope_rec(else_br, lock, fields)),
+        },
+        CoreExpr::Builtin { func, args } => CoreExpr::Builtin {
+            func: *func,
+            args: args
+                .iter()
+                .map(|a| qualify_scope_rec(a, lock, fields))
+                .collect(),
+        },
+        CoreExpr::StructLit { fields: sf } => CoreExpr::StructLit {
+            fields: sf
+                .iter()
+                .map(|(k, v)| (k.clone(), qualify_scope_rec(v, lock, fields)))
+                .collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn push_fairness_exprs(f: &FairnessSpec, out: &mut Vec<CoreExpr>) {
+    match f {
+        FairnessSpec::Weak(e) => out.push(e.clone()),
+        FairnessSpec::Strong { enabled, taken } => {
+            out.push(enabled.clone());
+            out.push(taken.clone());
+        }
+    }
+}
+
+/// Compute extra POR-visible transition indices required to soundly preserve
+/// all obligations inside `blocks` under Ample-Set Partial-Order Reduction.
+///
+/// Returns `None` when any obligation cannot be soundly preserved by stuttering
+/// POR (branching-time CTL, LTL with `X` next-step operator, or opaque builtin
+/// arguments), signaling callers to fall back to full exploration.
+pub fn concir_por_visible_for_blocks(
+    net: &PnModule,
+    blocks: &[VerifyBlock],
+) -> Option<BTreeSet<usize>> {
+    let (concir, _) = ConcirNet::from_pn_module(net);
+    let mut exprs = Vec::new();
+    let mut watched_milestones = BTreeSet::new();
+    let mut watched_resources = BTreeSet::new();
+    let mut watched_channels = BTreeSet::new();
+    let mut watched_scopes = BTreeSet::new();
+
+    for block in blocks {
+        for rule in &block.rules {
+            match &rule.kind {
+                VerifyRuleKind::Ctl { .. } => return None,
+                VerifyRuleKind::Ltl { formula, fairness } => {
+                    if formula_uses_next(formula) {
+                        return None;
+                    }
+                    collect_formula_exprs(formula, &mut exprs);
+                    for f in fairness {
+                        push_fairness_exprs(f, &mut exprs);
+                    }
+                }
+                VerifyRuleKind::Invariant { scope, expr }
+                | VerifyRuleKind::Bounds { scope, expr } => {
+                    exprs.push(qualify_single_scope(expr, scope, &net.vars));
+                    for s in scope {
+                        watched_resources.insert(s.clone());
+                    }
+                }
+                VerifyRuleKind::Precedence { effect, cause } => {
+                    exprs.push(effect.clone());
+                    exprs.push(cause.clone());
+                }
+                VerifyRuleKind::Response {
+                    cause,
+                    effect,
+                    fairness,
+                } => {
+                    exprs.push(cause.clone());
+                    exprs.push(effect.clone());
+                    if let Some(f) = fairness {
+                        push_fairness_exprs(f, &mut exprs);
+                    }
+                }
+                VerifyRuleKind::BeforeCompletion {
+                    witness,
+                    completion,
+                    ..
+                } => {
+                    exprs.push(witness.clone());
+                    exprs.push(completion.clone());
+                }
+                VerifyRuleKind::Reachable { goals } => {
+                    exprs.extend(goals.iter().cloned());
+                }
+                VerifyRuleKind::Completes { targets } => {
+                    for t in targets {
+                        watched_scopes.insert(t.join("::"));
+                    }
+                }
+                VerifyRuleKind::DeadlockFree
+                | VerifyRuleKind::Order { .. }
+                | VerifyRuleKind::Conserves { .. }
+                | VerifyRuleKind::Monotonic { .. } => {}
+            }
+        }
+    }
+
+    let mut watched_vars = BTreeSet::new();
+    let mut opaque_builtin = false;
+    for expr in &exprs {
+        let mut keys = Vec::new();
+        collect_expr_var_keys(expr, &mut keys);
+        watched_vars.extend(keys);
+        collect_builtin_reads(
+            expr,
+            &mut watched_milestones,
+            &mut watched_resources,
+            &mut watched_channels,
+            &mut watched_scopes,
+            &mut opaque_builtin,
+        );
+    }
+    if opaque_builtin {
+        return None;
+    }
+
+    let mut extra_visible = concir_visible_for_vars(&concir, &watched_vars);
+    for t in &concir.net.transitions {
+        if let ActionLabel::Milestone(ref ms) = t.label.action
+            && watched_milestones.contains(ms)
+        {
+            extra_visible.insert(t.id.index());
+        }
+        for arc in concir.net.arcs_for(t.id) {
+            let mut mutated_places = Vec::new();
+            match arc.direction {
+                UnipnArcDir::Input | UnipnArcDir::Output | UnipnArcDir::Reset => {
+                    mutated_places.push(arc.place);
+                }
+                UnipnArcDir::Broadcast { to } => {
+                    mutated_places.push(arc.place);
+                    mutated_places.push(to);
+                }
+                UnipnArcDir::Read | UnipnArcDir::Inhibitor => {}
+            }
+            for pid in mutated_places {
+                if let Some(place) = concir.net.place(pid) {
+                    if matches!(place.label.role, PlaceRole::Mutex | PlaceRole::RwLock)
+                        && watched_resources.contains(&place.name)
+                    {
+                        extra_visible.insert(t.id.index());
+                    }
+                    if place.label.role == PlaceRole::Channel
+                        && watched_channels.contains(&place.name)
+                    {
+                        extra_visible.insert(t.id.index());
+                    }
+                    if let Some(scope) = &place.label.scope
+                        && watched_scopes.contains(scope)
+                    {
+                        extra_visible.insert(t.id.index());
+                    }
+                }
+            }
+        }
+    }
+    Some(extra_visible)
 }
 
 /// Explore a [`PnModule`] using UniPN's schema-generic [`PorExplorer`] with

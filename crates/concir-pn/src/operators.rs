@@ -26,9 +26,9 @@ use unipn::analysis::{
     TransitionSystem,
 };
 use unipn::{
-    BackendResult, BackendVerdict, CapacityPolicy, DataVal, DomainOverflowPolicy,
-    HigherOrderConfig, HigherOrderError, IdMap, Marking, PlaceId, PnBackend, ProfileFlag,
-    QuerySpec, TransitionId, UniversalModel,
+    BackendResult, BackendVerdict, BuiltinHigherOrderBackend, CapacityPolicy, DataVal,
+    DomainOverflowPolicy, HigherOrderConfig, HigherOrderError, IdMap, Marking, PlaceId, PnBackend,
+    ProfileFlag, QuerySpec, TransitionId, UniversalModel,
 };
 
 use crate::model::{PlaceRole, PnModule, Profile};
@@ -760,6 +760,22 @@ pub fn concir_deadlock_query(net: &PnModule) -> QuerySpec {
     QuerySpec::DeadlockFreedomOutside {
         allowed_places: concir_allowed_terminal_places(net),
     }
+}
+
+/// Construct ConcIR's default sound [`BuiltinHigherOrderBackend`] with
+/// `DomainOverflowPolicy::Unknown` so out-of-domain variable updates never
+/// silently disappear as disabled transitions.
+pub fn concir_higher_order_backend(max_states: usize) -> BuiltinHigherOrderBackend {
+    BuiltinHigherOrderBackend::new(
+        AnalysisConfig {
+            strategy: SearchStrategy::Bfs,
+            max_states,
+        },
+        HigherOrderConfig {
+            domain_policy: DomainOverflowPolicy::Unknown,
+            ..HigherOrderConfig::default()
+        },
+    )
 }
 
 /// Verify `query` against `net` using any `unipn` [`PnBackend`] and resolve

@@ -1,16 +1,45 @@
 //! M5/M6 CLI commands: `lower`, `advise`, `analyze-crate`, `verify-refinement`, `mcp-schema`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use concir_core::verdict::Verdict;
+use concir_core::verdict::{SoundnessBoundary, Verdict};
 use concir_passes::{extract_design_cs, lower_design_to_pn, lower_req_to_pn};
 use concir_pn::{
-    analyze_structural_invariants, analyze_timed_state_classes, run_pn_backend,
+    analyze_structural_invariants, analyze_timed_higher_order, analyze_timed_state_classes,
+    concir_deadlock_query, concir_higher_order_backend, explore_pn_with_por, reduce_concir_net,
+    run_pn_backend, ConcirNet, ExplorationBounds, Profile,
 };
 use concir_repair::{advise_from_json_report, analyze_rust_crate, verify_code_refinement};
+use serde::{Deserialize, Serialize};
+use unipn::analysis::PorPreservation;
 
 use crate::commands::{load_unit, parse_args, parse_solver_opt, verdict_exit};
+
+/// Summary of a POR reachability exploration run emitted by `concir analyze-pn`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PorAnalyzeSummary {
+    pub states_explored: usize,
+    pub transitions_explored: usize,
+    pub deadlock_states: Vec<usize>,
+    pub terminal_states: Vec<usize>,
+    pub truncated: bool,
+    pub complete: bool,
+    pub boundary: SoundnessBoundary,
+}
+
+/// Summary of a schema-generic structural reduction pass emitted by `concir analyze-pn`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReduceAnalyzeSummary {
+    pub places_before: usize,
+    pub places_after: usize,
+    pub transitions_before: usize,
+    pub transitions_after: usize,
+    pub removed_places: usize,
+    pub removed_transitions: usize,
+    pub rules_applied: Vec<String>,
+}
 
 pub fn cmd_lower(args: &[String]) -> u8 {
     let parsed = match parse_args(args, &["--target"], &[], &[]) {
@@ -262,7 +291,7 @@ pub fn cmd_verify_refinement(args: &[String]) -> u8 {
 }
 
 pub fn cmd_analyze_pn(args: &[String]) -> u8 {
-    let parsed = match parse_args(args, &["--target", "--mode", "--format"], &[], &[]) {
+    let parsed = match parse_args(args, &["--target", "--mode", "--backend", "--format"], &[], &[]) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
@@ -270,7 +299,9 @@ pub fn cmd_analyze_pn(args: &[String]) -> u8 {
         }
     };
     if parsed.positionals.len() != 1 {
-        eprintln!("usage: concir analyze-pn <file.cir> [--target req|design] [--mode invariants|timed|backend|all] [--format json|sarif]");
+        eprintln!(
+            "usage: concir analyze-pn <file.cir> [--target req|design] [--mode invariants|timed|timed-higher-order|backend|por|reduce|all] [--backend auto|lpn|higher-order] [--format json|sarif]"
+        );
         return 2;
     }
     let path = &parsed.positionals[0];
@@ -285,8 +316,18 @@ pub fn cmd_analyze_pn(args: &[String]) -> u8 {
         return 2;
     }
     let mode = parsed.get("--mode").unwrap_or("all");
-    if !matches!(mode, "invariants" | "timed" | "backend" | "all") {
-        eprintln!("unsupported mode '{mode}' (expected invariants|timed|backend|all)");
+    if !matches!(
+        mode,
+        "invariants" | "timed" | "timed-higher-order" | "backend" | "por" | "reduce" | "all"
+    ) {
+        eprintln!(
+            "unsupported mode '{mode}' (expected invariants|timed|timed-higher-order|backend|por|reduce|all)"
+        );
+        return 2;
+    }
+    let backend_opt = parsed.get("--backend").unwrap_or("auto");
+    if !matches!(backend_opt, "auto" | "lpn" | "higher-order") {
+        eprintln!("unsupported backend '{backend_opt}' (expected auto|lpn|higher-order)");
         return 2;
     }
     let Ok(unit) = load_unit(path) else { return 2 };
@@ -325,22 +366,82 @@ pub fn cmd_analyze_pn(args: &[String]) -> u8 {
         }
     };
 
+    let needs_higher_order = net.profiles.contains(&Profile::Data)
+        || net.profiles.contains(&Profile::Color)
+        || !net.vars.is_empty()
+        || net
+            .transitions
+            .iter()
+            .any(|t| t.guard.is_some() || !t.updates.is_empty());
+
     let invariants = if matches!(mode, "invariants" | "all") {
         Some(analyze_structural_invariants(&net, 100_000))
     } else {
         None
     };
-    let timed = if matches!(mode, "timed" | "all") {
+    let timed = if mode == "timed-higher-order"
+        || (matches!(mode, "timed" | "all") && needs_higher_order)
+    {
+        Some(analyze_timed_higher_order(&net, 20_000))
+    } else if matches!(mode, "timed" | "all") {
         Some(analyze_timed_state_classes(&net, 20_000))
     } else {
         None
     };
-    let backend = if matches!(mode, "backend" | "all") {
-        Some(run_pn_backend(
+    let (backend, backend_selected) = if matches!(mode, "backend" | "all") {
+        if backend_opt == "higher-order" || (backend_opt == "auto" && needs_higher_order) {
+            let rep = run_pn_backend(
+                &net,
+                &concir_higher_order_backend(20_000),
+                &concir_deadlock_query(&net),
+            );
+            let name = rep.backend.clone();
+            (Some(rep), Some(name))
+        } else {
+            let rep = run_pn_backend(
+                &net,
+                &unipn::BuiltinLpnBackend::default(),
+                &concir_deadlock_query(&net),
+            );
+            let name = rep.backend.clone();
+            (Some(rep), Some(name))
+        }
+    } else {
+        (None, None)
+    };
+    let por = if matches!(mode, "por" | "all") {
+        let g = explore_pn_with_por(
             &net,
-            &unipn::BuiltinLpnBackend::default(),
-            &concir_pn::concir_deadlock_query(&net),
-        ))
+            ExplorationBounds::default(),
+            PorPreservation::Liveness,
+            &BTreeSet::new(),
+        );
+        Some(PorAnalyzeSummary {
+            states_explored: g.states.len(),
+            transitions_explored: g.edges.len(),
+            deadlock_states: g.deadlock_states,
+            terminal_states: g.terminal_states,
+            truncated: g.truncated,
+            complete: g.boundary.complete,
+            boundary: g.boundary,
+        })
+    } else {
+        None
+    };
+    let reduce = if matches!(mode, "reduce" | "all") {
+        let (concir, _) = ConcirNet::from_pn_module(&net);
+        let places_before = concir.net.num_places();
+        let transitions_before = concir.net.num_transitions();
+        let (reduced, out) = reduce_concir_net(&concir, &BTreeSet::new(), &BTreeSet::new());
+        Some(ReduceAnalyzeSummary {
+            places_before,
+            places_after: reduced.net.num_places(),
+            transitions_before,
+            transitions_after: reduced.net.num_transitions(),
+            removed_places: out.removed_places,
+            removed_transitions: out.removed_transitions,
+            rules_applied: vec!["duplicate_silent_net_transition".to_string()],
+        })
     } else {
         None
     };
@@ -364,6 +465,13 @@ pub fn cmd_analyze_pn(args: &[String]) -> u8 {
             _ => {}
         }
     }
+    if let Some(ref p) = por {
+        if !p.deadlock_states.is_empty() {
+            code = 1;
+        } else if !p.complete && code == 0 {
+            code = 3;
+        }
+    }
 
     let bundle = if format == "sarif" {
         crate::sarif::from_analyze_pn(
@@ -371,15 +479,20 @@ pub fn cmd_analyze_pn(args: &[String]) -> u8 {
             invariants.as_ref(),
             timed.as_ref(),
             backend.as_ref(),
+            por.as_ref(),
+            reduce.as_ref(),
             path,
         )
     } else {
         serde_json::json!({
             "target": target,
             "mode": mode,
+            "backend_selected": backend_selected,
             "invariants": invariants,
             "timed": timed,
             "backend": backend,
+            "por": por,
+            "reduce": reduce,
         })
     };
     println!(
@@ -470,9 +583,9 @@ pub fn cmd_mcp_schema(args: &[String]) -> u8 {
             { "name": "check", "args": ["<file.cir>"], "description": "Run static dialect verification (C101-C501, R001-R007)." },
             { "name": "lower", "args": ["<file.cir>", "--target req|design|all"], "description": "Emit canonical lowered concir-ir/2 JSON (pn_req, pn_design, cs)." },
             { "name": "export-pn", "args": ["<file.cir>", "--format json|unipn-json|dot|pnml|tina|lola|romeo|tapaal|oris", "--profile pt|full", "--target req|design", "--with-meta"], "description": "Export unipn-ir/1 or unipn-model/3 Petri net with explicit DegradationReport." },
-            { "name": "analyze-pn", "args": ["<file.cir>", "--target req|design", "--mode invariants|timed|backend|all", "--format json|sarif"], "description": "Run UniPN structural P/T-semiflow invariants, dense-time DBM state-class analysis, and BuiltinLpnBackend checks." },
-            { "name": "verify-req", "args": ["<file.cir>"], "description": "Verify requirement net N_req and deadlock freedom." },
-            { "name": "verify-design", "args": ["<file.cir>", "--solver auto|z3|cvc5", "--format json|sarif"], "description": "Verify N_design protocol, N_req <= N_design refinement, and design-time SMT." },
+            { "name": "analyze-pn", "args": ["<file.cir>", "--target req|design", "--mode invariants|timed|timed-higher-order|backend|por|reduce|all", "--backend auto|lpn|higher-order", "--format json|sarif"], "description": "Run UniPN structural P/T-semiflow invariants, pure/joint dense-time DBM state-class analysis, backend dispatch (auto/lpn/higher-order), POR, and structural reduction." },
+            { "name": "verify-req", "args": ["<file.cir>", "--por"], "description": "Verify requirement net N_req and deadlock freedom (optional obligation-preserving POR)." },
+            { "name": "verify-design", "args": ["<file.cir>", "--solver auto|z3|cvc5", "--por", "--format json|sarif"], "description": "Verify N_design protocol (optional obligation-preserving POR), N_req <= N_design refinement, and design-time SMT." },
             { "name": "verify-domain", "args": ["<file.cir>", "--solver auto|z3|cvc5"], "description": "Prove domain invariants across InitState and critical-section exits via SMT." },
             { "name": "repair-auto", "args": ["<file.cir>"], "description": "Run Loop 0 deterministic lock-order cycle repair." },
             { "name": "advise", "args": ["<report.json>", "--baseline <base.cir>", "--format json|markdown"], "description": "Compress failure reports into concir-repair-advice/2." },
