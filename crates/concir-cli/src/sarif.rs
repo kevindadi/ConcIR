@@ -726,40 +726,41 @@ pub fn from_analyze_pn(
         }
     }
     if let Some(p) = por {
-        if !p.deadlock_states.is_empty() {
-            results.push(make_result(
-                "concir/protocol",
-                "error",
-                &format!(
-                    "POR exploration found {} reachable deadlock state(s): {:?}",
-                    p.deadlock_states.len(),
-                    p.deadlock_states
-                ),
-                &Location::Unknown,
-                Some(spec_uri),
-                spec_uri,
-                None,
-                None,
-            ));
-        } else if !p.complete {
-            merge_boundary(&mut boundary, &p.boundary);
-            if boundary.complete {
-                boundary.push_reason(
-                    "por_incomplete",
-                    "POR exploration soundness boundary was incomplete",
-                    Location::Unknown,
-                );
+        merge_boundary(&mut boundary, &p.boundary);
+        merge_verdict_boundary(&mut boundary, &p.verdict, "por_unknown");
+        match &p.verdict {
+            Verdict::Pass => {}
+            Verdict::Fail { witness, loc } => {
+                results.push(make_result(
+                    "concir/protocol",
+                    "error",
+                    witness,
+                    loc,
+                    Some(spec_uri),
+                    spec_uri,
+                    None,
+                    Some(json!({ "soundness_boundary": p.boundary })),
+                ));
             }
-            results.push(make_result(
-                "concir/soundness-boundary",
-                "warning",
-                "POR exploration was incomplete",
-                &Location::Unknown,
-                Some(spec_uri),
-                spec_uri,
-                None,
-                Some(json!({ "soundness_boundary": p.boundary })),
-            ));
+            Verdict::Unknown { reason, .. } => {
+                if boundary.complete {
+                    boundary.push_reason(
+                        "por_incomplete",
+                        "POR exploration soundness boundary was incomplete",
+                        Location::Unknown,
+                    );
+                }
+                results.push(make_result(
+                    "concir/soundness-boundary",
+                    "warning",
+                    reason,
+                    &Location::Unknown,
+                    Some(spec_uri),
+                    spec_uri,
+                    None,
+                    Some(json!({ "soundness_boundary": p.boundary })),
+                ));
+            }
         }
     }
 
@@ -776,4 +777,84 @@ pub fn from_analyze_pn(
     }
 
     wrap_sarif(standard_rules(), results, props)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code_commands::PorAnalyzeSummary;
+
+    #[test]
+    fn from_analyze_pn_merges_por_boundary_on_fail_and_reports_unknown_on_semantic_fault() {
+        let mut trunc_boundary = SoundnessBoundary::complete();
+        trunc_boundary.push_reason(
+            "state_space_truncated",
+            "POR truncated at max_states",
+            Location::Unknown,
+        );
+        let fail_summary = PorAnalyzeSummary {
+            verdict: Verdict::fail("deadlock found at state #1", Location::Unknown),
+            states_explored: 2,
+            transitions_explored: 1,
+            deadlock_states: vec![1],
+            terminal_states: Vec::new(),
+            truncated: true,
+            complete: false,
+            boundary: trunc_boundary,
+        };
+        let fail_sarif = from_analyze_pn(
+            "design",
+            None,
+            None,
+            None,
+            Some(&fail_summary),
+            None,
+            "spec.cir",
+        );
+        assert_eq!(
+            fail_sarif["runs"][0]["properties"]["soundness_boundary"]["complete"],
+            false
+        );
+        assert!(fail_sarif["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ruleId"] == "concir/protocol" && r["level"] == "error"));
+
+        let mut time_boundary = SoundnessBoundary::complete();
+        time_boundary.push_reason(
+            "unmodeled_time_window",
+            "explore_pn_with_por ignores Profile::Time firing intervals",
+            Location::Unknown,
+        );
+        let unknown_summary = PorAnalyzeSummary {
+            verdict: Verdict::unknown(
+                time_boundary.clone(),
+                "POR exploration encountered semantic soundness boundary fault(s)",
+            ),
+            states_explored: 1,
+            transitions_explored: 0,
+            deadlock_states: vec![0],
+            terminal_states: Vec::new(),
+            truncated: false,
+            complete: false,
+            boundary: time_boundary,
+        };
+        let unk_sarif = from_analyze_pn(
+            "design",
+            None,
+            None,
+            None,
+            Some(&unknown_summary),
+            None,
+            "spec.cir",
+        );
+        let unk_results = unk_sarif["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(
+            unk_sarif["runs"][0]["properties"]["soundness_boundary"]["complete"],
+            false
+        );
+        assert!(unk_results.iter().any(|r| r["level"] == "warning"));
+        assert!(!unk_results.iter().any(|r| r["level"] == "error"));
+    }
 }

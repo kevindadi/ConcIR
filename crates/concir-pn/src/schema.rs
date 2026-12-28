@@ -138,6 +138,10 @@ fn collect_expr_var_keys(expr: &CoreExpr, out: &mut Vec<String>) {
             if !segs.is_empty() {
                 push_unique(segs.join("::"), out);
                 push_var_with_root(&segs[0], out);
+                if segs.len() == 2 {
+                    push_unique(format!("{}.{}", segs[0], segs[1]), out);
+                    push_var_with_root(&segs[1], out);
+                }
             }
         }
         CoreExpr::Field { base, .. } => {
@@ -1469,15 +1473,13 @@ pub fn concir_visible_transitions(
 
 fn formula_uses_next(f: &TemporalFormula) -> bool {
     match f {
-        TemporalFormula::X(_) => true,
+        TemporalFormula::X(_) | TemporalFormula::AX(_) | TemporalFormula::EX(_) => true,
         TemporalFormula::Atom(_) => false,
         TemporalFormula::Not(a)
         | TemporalFormula::AG(a)
         | TemporalFormula::AF(a)
-        | TemporalFormula::AX(a)
         | TemporalFormula::EG(a)
         | TemporalFormula::EF(a)
-        | TemporalFormula::EX(a)
         | TemporalFormula::G(a)
         | TemporalFormula::F(a) => formula_uses_next(a),
         TemporalFormula::And(args) | TemporalFormula::Or(args) => {

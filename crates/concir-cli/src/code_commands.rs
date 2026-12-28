@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use concir_core::verdict::{SoundnessBoundary, Verdict};
+use concir_core::loc::Location;
+use concir_core::verdict::{ApproximationKind, PropertyPolarity, SoundnessBoundary, Verdict};
 use concir_passes::{extract_design_cs, lower_design_to_pn, lower_req_to_pn};
 use concir_pn::{
     analyze_structural_invariants, analyze_timed_higher_order, analyze_timed_state_classes,
@@ -20,6 +21,7 @@ use crate::commands::{load_unit, parse_args, parse_solver_opt, verdict_exit};
 /// Summary of a POR reachability exploration run emitted by `concir analyze-pn`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PorAnalyzeSummary {
+    pub verdict: Verdict,
     pub states_explored: usize,
     pub transitions_explored: usize,
     pub deadlock_states: Vec<usize>,
@@ -416,14 +418,54 @@ pub fn cmd_analyze_pn(args: &[String]) -> u8 {
             PorPreservation::Liveness,
             &BTreeSet::new(),
         );
+        let mut por_boundary = g.boundary.clone();
+        let approx = net.envelope.degradations.overall_approx();
+        let exact_or_ext = matches!(approx, ApproximationKind::Exact | ApproximationKind::Extension);
+        let has_semantic_fault = por_boundary
+            .reasons
+            .iter()
+            .any(|r| r.kind != "state_space_truncated");
+        let verdict = if !exact_or_ext {
+            por_boundary.push_reason(
+                "unsound_approximation",
+                format!("{approx:?} cannot soundly verify deadlock_free under POR"),
+                Location::Unknown,
+            );
+            Verdict::unknown(
+                por_boundary.clone(),
+                format!("POR deadlock check inconclusive under {approx:?}"),
+            )
+        } else if has_semantic_fault {
+            Verdict::unknown(
+                por_boundary.clone(),
+                "POR exploration encountered semantic soundness boundary fault(s)",
+            )
+        } else if let Some(&first_dead) = g.deadlock_states.first() {
+            let trace = g.trace_to(&net, first_dead);
+            let loc = trace
+                .last()
+                .map(|s| s.loc.clone())
+                .unwrap_or(Location::Unknown);
+            Verdict::fail(
+                format!(
+                    "POR exploration found {} reachable deadlock state(s): {:?}",
+                    g.deadlock_states.len(),
+                    g.deadlock_states
+                ),
+                loc,
+            )
+        } else {
+            Verdict::sound_pass(&por_boundary, approx, PropertyPolarity::Safety)
+        };
         Some(PorAnalyzeSummary {
+            verdict,
             states_explored: g.states.len(),
             transitions_explored: g.edges.len(),
             deadlock_states: g.deadlock_states,
             terminal_states: g.terminal_states,
             truncated: g.truncated,
-            complete: g.boundary.complete,
-            boundary: g.boundary,
+            complete: por_boundary.complete,
+            boundary: por_boundary,
         })
     } else {
         None
@@ -440,7 +482,11 @@ pub fn cmd_analyze_pn(args: &[String]) -> u8 {
             transitions_after: reduced.net.num_transitions(),
             removed_places: out.removed_places,
             removed_transitions: out.removed_transitions,
-            rules_applied: vec!["duplicate_silent_net_transition".to_string()],
+            rules_applied: if out.removed_places > 0 || out.removed_transitions > 0 {
+                vec!["duplicate_silent_net_transition".to_string()]
+            } else {
+                Vec::new()
+            },
         })
     } else {
         None
@@ -455,6 +501,7 @@ pub fn cmd_analyze_pn(args: &[String]) -> u8 {
     for v in [
         timed.as_ref().map(|t| &t.verdict),
         backend.as_ref().map(|b| &b.verdict),
+        por.as_ref().map(|p| &p.verdict),
     ]
     .into_iter()
     .flatten()
@@ -463,13 +510,6 @@ pub fn cmd_analyze_pn(args: &[String]) -> u8 {
             Verdict::Fail { .. } => code = 1,
             Verdict::Unknown { .. } if code == 0 => code = 3,
             _ => {}
-        }
-    }
-    if let Some(ref p) = por {
-        if !p.deadlock_states.is_empty() {
-            code = 1;
-        } else if !p.complete && code == 0 {
-            code = 3;
         }
     }
 

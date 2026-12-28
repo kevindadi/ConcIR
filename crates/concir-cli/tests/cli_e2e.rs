@@ -281,6 +281,7 @@ fn cli_v2_end_to_end_commands() {
     assert_eq!(apn_json["backend"]["backend"], "unipn-builtin-higher-order");
     assert_eq!(apn_json["backend_selected"], "unipn-builtin-higher-order");
     assert_eq!(apn_json["por"]["complete"], true);
+    assert_eq!(apn_json["por"]["verdict"]["status"], "pass");
     assert!(apn_json["reduce"].is_object());
 
     for extra_mode in ["timed-higher-order", "por", "reduce"] {
@@ -375,6 +376,32 @@ fn cli_v2_end_to_end_commands() {
     let apn_sarif: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(apn_sarif["version"], "2.1.0");
     assert!(apn_sarif["runs"][0]["properties"]["degradations"].is_object());
+
+    let out = Command::new(bin_path())
+        .args([
+            "analyze-pn",
+            buggy_path.to_str().unwrap(),
+            "--mode",
+            "por",
+            "--format",
+            "sarif",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let buggy_por_sarif: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(buggy_por_sarif["version"], "2.1.0");
+    assert!(buggy_por_sarif["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["ruleId"] == "concir/protocol" && r["level"] == "error"));
 
     let _ = fs::remove_dir_all(&tmp);
 }

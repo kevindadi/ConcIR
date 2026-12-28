@@ -769,6 +769,41 @@ fn concir_por_visible_for_blocks_guards_ctl_and_next_and_preserves_obligations()
     }];
     assert!(concir_por_visible_for_blocks(&net, &next_ltl_block).is_none());
 
+    let ax_ltl_block = vec![VerifyBlock {
+        name: None,
+        rules: vec![VerifyRule {
+            id: Some("ltl_ax".into()),
+            kind: VerifyRuleKind::Ltl {
+                formula: TemporalFormula::AX(Box::new(TemporalFormula::Atom(
+                    parse_expr("flag").unwrap(),
+                ))),
+                fairness: Vec::new(),
+            },
+            non_vacuous: false,
+            loc: loc(11),
+        }],
+        loc: loc(11),
+    }];
+    assert!(concir_por_visible_for_blocks(&net, &ax_ltl_block).is_none());
+
+    let path_var_block = vec![VerifyBlock {
+        name: None,
+        rules: vec![VerifyRule {
+            id: Some("path_goal".into()),
+            kind: VerifyRuleKind::Reachable {
+                goals: vec![parse_expr("M::flag").unwrap()],
+            },
+            non_vacuous: false,
+            loc: loc(11),
+        }],
+        loc: loc(11),
+    }];
+    assert!(
+        concir_por_visible_for_blocks(&net, &path_var_block)
+            .expect("expected Some(vis) for 2-segment path variable")
+            .contains(&t_a)
+    );
+
     let mixed_blocks = vec![VerifyBlock {
         name: None,
         rules: vec![
