@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use concir_core::expr::parse_expr;
+use concir_core::expr::{parse_expr, Value};
 use concir_core::interfaces::{ActionLabel, DialectVerifier};
 use concir_core::loc::{FileId, Location, Span};
 use concir_core::ty::Type;
@@ -8,14 +8,15 @@ use concir_core::verdict::{ApproximationKind, Verdict};
 use concir_dialects::spec::{VerifyBlock, VerifyRule, VerifyRuleKind};
 use concir_pn::{
     explore_pn, explore_pn_with_por, export_external, from_universal_model, import_external,
-    reduce_concir_net, to_universal_model, verify_pn_obligations, ArcDir, ConcirNet,
-    ConcirStepEvent, ConcirTransitionSystem, ExplorationBounds, ExternalFormat, PlaceRole,
-    PnModule, PnUpdate, Profile, RwFootprint,
+    reduce_concir_net, to_universal_model, verify_pn_obligations, ArcDir, ConcirGuard,
+    ConcirGuardCtx, ConcirNet, ConcirStepEvent, ConcirTransitionSystem, ConcirUpdate,
+    ConcirUpdateCtx, ConcirUpdateError, ExplorationBounds, ExternalFormat, PlaceRole, PnModule,
+    PnUpdate, PnVarDecl, Profile, RwFootprint,
 };
 use unipn::analysis::{
     AnalysisConfig, BuiltinExplorer, ObservableTransitionSystem, PorPreservation, StateExplorer,
 };
-use unipn::TransitionId;
+use unipn::{GuardPredicate, StateUpdater, TransitionId};
 
 fn loc(line: u32) -> Location {
     Location::DslSpan(Span::new(FileId(20), line, 1, line, 24))
@@ -439,4 +440,245 @@ fn reduce_concir_net_eliminates_duplicate_silent_transitions_while_preserving_pr
         out.transition_map[t_dup_a].is_some() ^ out.transition_map[t_dup_b].is_some(),
         "exactly one of the unprotected duplicate silent transitions must be removed"
     );
+}
+
+#[test]
+fn concir_guard_and_updater_traits_enforce_eval_and_domain_bounds() {
+    let mut net = PnModule::new("trait_caps", [Profile::Pt, Profile::Data]);
+    net.add_var(
+        "k",
+        Type::BoundedInt { lo: 0, hi: 1 },
+        parse_expr("1").unwrap(),
+        loc(1),
+    );
+    let p0 = net.add_place("p0", PlaceRole::Control, None, 1, None, loc(2));
+    let p1 = net.add_place("p1", PlaceRole::ControlEnd, None, 0, None, loc(3));
+    let t = net.add_transition("step", ActionLabel::Tau, None, Vec::new(), RwFootprint::default(), loc(4));
+    net.add_arc(p0, t, ArcDir::In, 1);
+    net.add_arc(p1, t, ArcDir::Out, 1);
+
+    let (concir, _) = ConcirNet::from_pn_module(&net);
+    let state = concir.initial_pn_state();
+    let g_ctx = ConcirGuardCtx {
+        concir: &concir,
+        state: &state,
+    };
+
+    assert_eq!(
+        ConcirGuard {
+            expr: Some(parse_expr("k == 1").unwrap()),
+            reads: Vec::new(),
+        }
+        .evaluate(&g_ctx),
+        Ok(true)
+    );
+    assert_eq!(
+        ConcirGuard {
+            expr: Some(parse_expr("k == 0").unwrap()),
+            reads: Vec::new(),
+        }
+        .evaluate(&g_ctx),
+        Ok(false)
+    );
+    assert!(ConcirGuard {
+        expr: Some(parse_expr("k + 1").unwrap()),
+        reads: Vec::new(),
+    }
+    .evaluate(&g_ctx)
+    .is_err());
+    assert!(ConcirGuard {
+        expr: Some(parse_expr("missing_var == 1").unwrap()),
+        reads: Vec::new(),
+    }
+    .evaluate(&g_ctx)
+    .is_err());
+
+    let var_defs: BTreeMap<&str, &PnVarDecl> =
+        concir.vars.iter().map(|v| (v.name.as_str(), v)).collect();
+
+    let mut next_ok = state.vars.clone();
+    let ok_upd = ConcirUpdate {
+        updates: vec![PnUpdate {
+            target: "k".into(),
+            expr: parse_expr("0").unwrap(),
+        }],
+        reads: Vec::new(),
+        writes: vec!["k".into()],
+    };
+    assert_eq!(
+        ok_upd.apply(&mut ConcirUpdateCtx {
+            concir: &concir,
+            var_defs: &var_defs,
+            current: &state,
+            next_vars: &mut next_ok,
+        }),
+        Ok(())
+    );
+    assert_eq!(next_ok.get("k"), Some(&Value::Int(0)));
+
+    let mut next_ovf = state.vars.clone();
+    let ovf_upd = ConcirUpdate {
+        updates: vec![PnUpdate {
+            target: "k".into(),
+            expr: parse_expr("k + 1").unwrap(),
+        }],
+        reads: Vec::new(),
+        writes: vec!["k".into()],
+    };
+    assert!(matches!(
+        ovf_upd.apply(&mut ConcirUpdateCtx {
+            concir: &concir,
+            var_defs: &var_defs,
+            current: &state,
+            next_vars: &mut next_ovf,
+        }),
+        Err(ConcirUpdateError::DomainOverflow(_))
+    ));
+
+    let mut next_err = state.vars.clone();
+    let err_upd = ConcirUpdate {
+        updates: vec![PnUpdate {
+            target: "k".into(),
+            expr: parse_expr("k / 0").unwrap(),
+        }],
+        reads: Vec::new(),
+        writes: vec!["k".into()],
+    };
+    assert!(matches!(
+        err_upd.apply(&mut ConcirUpdateCtx {
+            concir: &concir,
+            var_defs: &var_defs,
+            current: &state,
+            next_vars: &mut next_err,
+        }),
+        Err(ConcirUpdateError::EvalFault(_))
+    ));
+}
+
+#[test]
+fn explore_pn_unifies_with_concir_transition_system_on_depth_faults_and_zero_weight() {
+    // 1. max_depth truncation produces truncated_states and incomplete boundary.
+    let mut chain = PnModule::new("depth_chain", [Profile::Pt]);
+    let p0 = chain.add_place("p0", PlaceRole::Control, None, 1, None, loc(1));
+    let p1 = chain.add_place("p1", PlaceRole::Control, None, 0, None, loc(2));
+    let p2 = chain.add_place("p2", PlaceRole::ControlEnd, None, 0, None, loc(3));
+    let t1 = chain.add_transition("step1", ActionLabel::Tau, None, Vec::new(), RwFootprint::default(), loc(4));
+    let t2 = chain.add_transition("step2", ActionLabel::Tau, None, Vec::new(), RwFootprint::default(), loc(5));
+    chain.add_arc(p0, t1, ArcDir::In, 1);
+    chain.add_arc(p1, t1, ArcDir::Out, 1);
+    chain.add_arc(p1, t2, ArcDir::In, 1);
+    chain.add_arc(p2, t2, ArcDir::Out, 1);
+
+    let g_trunc = explore_pn(
+        &chain,
+        ExplorationBounds {
+            max_states: 100,
+            max_depth: 1,
+        },
+    );
+    assert!(g_trunc.truncated);
+    assert_eq!(g_trunc.states.len(), 2);
+    assert_eq!(g_trunc.truncated_states, vec![1]);
+    assert!(g_trunc
+        .boundary
+        .reasons
+        .iter()
+        .any(|r| r.kind == "state_space_truncated"));
+
+    // 2. Domain overflow blocks successor firing and marks state blocked + incomplete.
+    let mut ovf = PnModule::new("overflow_net", [Profile::Pt, Profile::Data]);
+    ovf.add_var(
+        "x",
+        Type::BoundedInt { lo: 0, hi: 1 },
+        parse_expr("1").unwrap(),
+        loc(10),
+    );
+    let op0 = ovf.add_place("p0", PlaceRole::Control, None, 1, None, loc(11));
+    let op1 = ovf.add_place("p1", PlaceRole::ControlEnd, None, 0, None, loc(12));
+    let ot = ovf.add_transition(
+        "inc",
+        ActionLabel::Tau,
+        None,
+        vec![PnUpdate {
+            target: "x".into(),
+            expr: parse_expr("x + 1").unwrap(),
+        }],
+        RwFootprint::default(),
+        loc(13),
+    );
+    ovf.add_arc(op0, ot, ArcDir::In, 1);
+    ovf.add_arc(op1, ot, ArcDir::Out, 1);
+    let g_ovf = explore_pn(&ovf, ExplorationBounds::default());
+    assert_eq!(g_ovf.deadlock_states, vec![0]);
+    assert!(!g_ovf.boundary.complete);
+    assert!(g_ovf
+        .boundary
+        .reasons
+        .iter()
+        .any(|r| r.kind == "domain_overflow"));
+
+    // 3. Guard eval error marks boundary incomplete with eval_error.
+    let mut eval_bad = PnModule::new("eval_bad", [Profile::Pt, Profile::Data]);
+    let ep0 = eval_bad.add_place("p0", PlaceRole::Control, None, 1, None, loc(20));
+    let ep1 = eval_bad.add_place("p1", PlaceRole::ControlEnd, None, 0, None, loc(21));
+    let et = eval_bad.add_transition(
+        "bad_guard",
+        ActionLabel::Tau,
+        Some(parse_expr("unknown_var == 1").unwrap()),
+        Vec::new(),
+        RwFootprint::default(),
+        loc(22),
+    );
+    eval_bad.add_arc(ep0, et, ArcDir::In, 1);
+    eval_bad.add_arc(ep1, et, ArcDir::Out, 1);
+    let g_eval = explore_pn(&eval_bad, ExplorationBounds::default());
+    assert!(!g_eval.boundary.complete);
+    assert!(g_eval
+        .boundary
+        .reasons
+        .iter()
+        .any(|r| r.kind == "eval_error"));
+
+    // 4. Zero-weight arc marks boundary incomplete in both explore_pn and explore_pn_with_por.
+    let mut zw = PnModule::new("zero_weight", [Profile::Pt]);
+    let zp0 = zw.add_place("p0", PlaceRole::Control, None, 1, None, loc(30));
+    let zp1 = zw.add_place("p1", PlaceRole::ControlEnd, None, 0, None, loc(31));
+    let zt = zw.add_transition("zw_step", ActionLabel::Tau, None, Vec::new(), RwFootprint::default(), loc(32));
+    zw.add_arc(zp0, zt, ArcDir::In, 0);
+    zw.add_arc(zp1, zt, ArcDir::Out, 1);
+    let g_zw = explore_pn(&zw, ExplorationBounds::default());
+    assert!(!g_zw.boundary.complete);
+    assert!(g_zw
+        .boundary
+        .reasons
+        .iter()
+        .any(|r| r.kind == "zero_weight_arc"));
+    let g_zw_por = explore_pn_with_por(
+        &zw,
+        ExplorationBounds::default(),
+        PorPreservation::Safety,
+        &BTreeSet::new(),
+    );
+    assert!(!g_zw_por.boundary.complete);
+    assert!(g_zw_por
+        .boundary
+        .reasons
+        .iter()
+        .any(|r| r.kind == "zero_weight_arc"));
+
+    // 5. Invalid time window [5, 2] marks soundness boundary incomplete.
+    let mut bad_tw = PnModule::new("invalid_tw", [Profile::Pt]);
+    let bp0 = bad_tw.add_place("p0", PlaceRole::Control, None, 1, None, loc(40));
+    let bp1 = bad_tw.add_place("p1", PlaceRole::ControlEnd, None, 0, None, loc(41));
+    let bt = bad_tw.add_transition("bad_tw_step", ActionLabel::Tau, None, Vec::new(), RwFootprint::default(), loc(42));
+    bad_tw.transitions[bt].time_window = Some((5, 2));
+    bad_tw.add_arc(bp0, bt, ArcDir::In, 1);
+    bad_tw.add_arc(bp1, bt, ArcDir::Out, 1);
+    let g_tw = explore_pn(&bad_tw, ExplorationBounds::default());
+    assert!(!g_tw.boundary.complete);
+    assert!(g_tw
+        .boundary
+        .reasons
+        .iter()
+        .any(|r| r.kind == "invalid_time_window"));
 }

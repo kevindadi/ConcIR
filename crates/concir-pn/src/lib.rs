@@ -77,9 +77,9 @@ pub use refine::{check_pn_refinement, RefinementConfig, RefinementReport, Refine
 pub use schema::{
     concir_preserved_set, concir_visible_for_vars, concir_visible_transitions,
     explore_pn_with_por, lift_core_bool_expr, lift_core_expr, lift_core_updates,
-    reduce_concir_net, ConcirBuiltinIndependence, ConcirGuard, ConcirNet, ConcirNetSchema,
-    ConcirPlaceMeta, ConcirStepEvent, ConcirTimedSchema, ConcirTransitionMeta,
-    ConcirTransitionSystem, ConcirUpdate,
+    reduce_concir_net, ConcirBuiltinIndependence, ConcirGuard, ConcirGuardCtx, ConcirNet,
+    ConcirNetSchema, ConcirPlaceMeta, ConcirStepEvent, ConcirTimedSchema, ConcirTransitionMeta,
+    ConcirTransitionSystem, ConcirUpdate, ConcirUpdateCtx, ConcirUpdateError,
 };
 pub use universal::{
     concir_approx_to_unipn, export_external, from_universal_model, import_external,
