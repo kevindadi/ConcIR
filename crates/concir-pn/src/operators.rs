@@ -27,8 +27,8 @@ use unipn::analysis::{
 };
 use unipn::{
     BackendResult, BackendVerdict, CapacityPolicy, DataVal, DomainOverflowPolicy,
-    HigherOrderConfig, HigherOrderError, IdMap, Marking, PlaceId, PnBackend, QuerySpec,
-    TransitionId, UniversalModel,
+    HigherOrderConfig, HigherOrderError, IdMap, Marking, PlaceId, PnBackend, ProfileFlag,
+    QuerySpec, TransitionId, UniversalModel,
 };
 
 use crate::model::{PlaceRole, PnModule, Profile};
@@ -771,9 +771,35 @@ pub fn run_pn_backend<B: PnBackend>(
 ) -> ResolvedBackendReport {
     let (concir, prov) = ConcirNet::from_pn_module(net);
     let model = concir.to_universal_model();
+    let mut effective_boundary = concir.envelope.soundness_boundary.clone();
+
+    if backend.supported_profiles().contains(ProfileFlag::Data) {
+        let mut pre_deg = DegradationReport::empty();
+        merge_unipn_degradations(&mut pre_deg, &model.degradations, Location::Unknown);
+        if check_unlifted_data_semantics(
+            &concir,
+            &model,
+            "run_pn_backend",
+            &mut effective_boundary,
+            &mut pre_deg,
+        ) {
+            return ResolvedBackendReport {
+                backend: backend.backend_id().to_string(),
+                verdict: Verdict::unknown(
+                    effective_boundary,
+                    "unsupported CoreExpr guard or update prevented exact backend verification",
+                ),
+                raw_verdict: "unknown".to_string(),
+                summary: "unsupported CoreExpr guard or update prevented exact backend verification"
+                    .to_string(),
+                witness: Vec::new(),
+                degradations: pre_deg,
+            };
+        }
+    }
+
     let result = backend.verify(&model, query);
     let witness = resolve_backend_witness(&result, None, &prov);
-    let mut effective_boundary = concir.envelope.soundness_boundary.clone();
     let mut degradations = DegradationReport::empty();
     let mut model_deg = DegradationReport::empty();
     merge_unipn_degradations(&mut model_deg, &model.degradations, Location::Unknown);
@@ -786,28 +812,6 @@ pub fn run_pn_backend<B: PnBackend>(
     }
     degradations.merge(res_deg);
     let approx = degradations.overall_approx();
-
-    if matches!(approx, ApproximationKind::Exact | ApproximationKind::Extension)
-        && check_unlifted_data_semantics(
-            &concir,
-            &model,
-            "run_pn_backend",
-            &mut effective_boundary,
-            &mut degradations,
-        )
-    {
-        return ResolvedBackendReport {
-            backend: result.backend,
-            verdict: Verdict::unknown(
-                effective_boundary,
-                "unsupported CoreExpr guard or update prevented exact backend verification",
-            ),
-            raw_verdict: "unknown".to_string(),
-            summary: result.summary,
-            witness: Vec::new(),
-            degradations,
-        };
-    }
 
     let (raw_verdict, verdict) = match result.verdict {
         BackendVerdict::Satisfied => {

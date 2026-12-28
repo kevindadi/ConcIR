@@ -665,4 +665,20 @@ fn explore_pn_unifies_with_concir_transition_system_on_depth_faults_and_zero_wei
         .reasons
         .iter()
         .any(|r| r.kind == "zero_weight_arc"));
+
+    // 5. Invalid time window [5, 2] marks soundness boundary incomplete.
+    let mut bad_tw = PnModule::new("invalid_tw", [Profile::Pt]);
+    let bp0 = bad_tw.add_place("p0", PlaceRole::Control, None, 1, None, loc(40));
+    let bp1 = bad_tw.add_place("p1", PlaceRole::ControlEnd, None, 0, None, loc(41));
+    let bt = bad_tw.add_transition("bad_tw_step", ActionLabel::Tau, None, Vec::new(), RwFootprint::default(), loc(42));
+    bad_tw.transitions[bt].time_window = Some((5, 2));
+    bad_tw.add_arc(bp0, bt, ArcDir::In, 1);
+    bad_tw.add_arc(bp1, bt, ArcDir::Out, 1);
+    let g_tw = explore_pn(&bad_tw, ExplorationBounds::default());
+    assert!(!g_tw.boundary.complete);
+    assert!(g_tw
+        .boundary
+        .reasons
+        .iter()
+        .any(|r| r.kind == "invalid_time_window"));
 }

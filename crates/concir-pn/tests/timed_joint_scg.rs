@@ -10,7 +10,7 @@ use concir_pn::{
 };
 use unipn::analysis::tpn::{state_class_graph, TpnSemantics};
 use unipn::analysis::{AnalysisConfig, SearchStrategy};
-use unipn::{BoolExpr, BuiltinHigherOrderBackend, CmpOp, Expr, Op, Val};
+use unipn::{BoolExpr, BuiltinHigherOrderBackend, CmpOp, Expr, Op, PlaceId, QuerySpec, Val};
 
 fn loc(line: u32) -> Location {
     Location::DslSpan(Span::new(FileId(30), line, 1, line, 24))
@@ -656,6 +656,27 @@ fn higher_order_backend_proves_data_net_and_fails_closed_on_unlifted_update() {
     assert_eq!(
         unk_rep.degradations.overall_approx(),
         ApproximationKind::Incomplete
+    );
+
+    // Even when an OverApprox degradation is already present, a Data-capable backend
+    // must still fail closed on unlifted updates instead of proving PlaceBound.
+    unlifted.envelope.degradations.push(
+        "prior_pass",
+        ApproximationKind::OverApprox,
+        "synthetic over-approximation",
+        loc(24),
+    );
+    let pb_rep = run_pn_backend(
+        &unlifted,
+        &BuiltinHigherOrderBackend::default(),
+        &QuerySpec::PlaceBound {
+            place: PlaceId(up_end),
+        },
+    );
+    assert!(
+        matches!(&pb_rep.verdict, Verdict::Unknown { boundary, .. } if boundary.reasons.iter().any(|r| r.kind == "unlifted_update_expr")),
+        "expected unlifted_update_expr Unknown verdict even with OverApprox, got {:?}",
+        pb_rep.verdict
     );
 
     // (d) Direct schema-generic structural invariants preserve mutex bounds & semiflows.

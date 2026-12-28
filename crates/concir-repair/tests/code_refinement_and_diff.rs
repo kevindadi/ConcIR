@@ -102,9 +102,7 @@ fn track_b_stage4_all_six_benchmarks_pass_refinement_and_smt() {
 fn adversarial_code_defect_suite_routes_all_fault_classes() {
     let unit = load_example("account_transfer.cir");
     let base_dir = copy_fixture("account_transfer", "adv_base");
-    let base_lib = fs::read_to_string(base_dir.join("src/lib.rs"))
-        .unwrap()
-        .replace("\r\n", "\n");
+    let base_lib = fs::read_to_string(base_dir.join("src/lib.rs")).unwrap();
 
     // 1. O1 hole purity violation
     let o1_dir = copy_fixture("account_transfer", "adv_o1");
@@ -123,9 +121,10 @@ fn adversarial_code_defect_suite_routes_all_fault_classes() {
     // 2. Frozen protocol tampering caught by validate_rust_hole_patch
     let tamper_dir = copy_fixture("account_transfer", "adv_tamper");
     let tampered = base_lib.replace(
-        "let mut a = shared.acct_a.lock().unwrap();\n    let mut b = shared.acct_b.lock().unwrap();",
-        "let mut a = shared.acct_a.lock().unwrap();\n    let mut b = shared.acct_b.lock().unwrap(); // tampered",
+        "let mut b = shared.acct_b.lock().unwrap();",
+        "let mut b = shared.acct_b.lock().unwrap(); // tampered",
     );
+    assert_ne!(tampered, base_lib, "tamper replacement must modify fixture");
     fs::write(tamper_dir.join("src/lib.rs"), &tampered).unwrap();
     let rep = validate_rust_hole_patch(&unit, &base_dir, &tamper_dir, "apply_ab", SolverKind::Auto).unwrap();
     assert!(matches!(rep.overall, Verdict::Fail { .. }));

@@ -548,15 +548,19 @@ impl ConcirNet {
                 match Interval::new(lo, false, UpperBound::Finite { value: hi, open: false }) {
                     Ok(iv) => timing = Some(iv),
                     Err(_) => {
+                        let msg = format!(
+                            "transition '{}' has invalid time_window [{lo}, {hi}]",
+                            t.name
+                        );
                         build_degradations.record(
                             "to_universal_model",
                             Some(ProfileFlag::Time),
                             unipn::ApproximationKind::Incomplete,
-                            format!(
-                                "transition '{}' has invalid time_window [{lo}, {hi}]",
-                                t.name
-                            ),
+                            msg.clone(),
                         );
+                        envelope
+                            .soundness_boundary
+                            .push_reason("invalid_time_window", msg, t.loc.clone());
                     }
                 }
             }
