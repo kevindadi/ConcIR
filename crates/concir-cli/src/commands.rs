@@ -7,6 +7,7 @@ use std::path::Path;
 use concir_core::interfaces::DialectVerifier;
 use concir_core::loc::FileId;
 use concir_core::verdict::{Severity, Verdict, VerifyReport};
+use concir_dialects::spec::VerifyBlock;
 use concir_dialects::{diff_requirements, ConcUnit};
 use concir_dsl::{format_unit, parse_str};
 use concir_passes::{
@@ -14,11 +15,13 @@ use concir_passes::{
     write_prompt_artifacts,
 };
 use concir_pn::{
-    check_pn_refinement, explore_pn, export_dot, export_external, strip_to_pt_profile,
-    verify_pn_obligations, AlphabetFilter, ExplorationBounds, ExternalFormat, RefinementConfig,
+    check_pn_refinement, concir_por_visible_for_blocks, explore_pn, explore_pn_with_por,
+    export_dot, export_external, strip_to_pt_profile, verify_pn_obligations, AlphabetFilter,
+    ExplorationBounds, ExploredGraph, ExternalFormat, PnModule, RefinementConfig,
 };
 use concir_repair::{repair_lock_order, AutoRepairOutcome, GateDecision, RepairSession};
 use concir_smt::{verify_domain_invariants_with_options, SolverKind};
+use unipn::analysis::PorPreservation;
 
 pub fn dispatch(cmd: &str, args: &[String]) -> u8 {
     match cmd {
@@ -330,8 +333,22 @@ fn cmd_export_pn(args: &[String]) -> u8 {
     0
 }
 
+fn explore_for_verifies(
+    net: &PnModule,
+    bounds: ExplorationBounds,
+    verifies: &[VerifyBlock],
+    use_por: bool,
+) -> ExploredGraph {
+    if use_por
+        && let Some(vis) = concir_por_visible_for_blocks(net, verifies)
+    {
+        return explore_pn_with_por(net, bounds, PorPreservation::Liveness, &vis);
+    }
+    explore_pn(net, bounds)
+}
+
 fn cmd_verify_req(args: &[String]) -> u8 {
-    let parsed = match parse_args(args, &[], &[], &[]) {
+    let parsed = match parse_args(args, &[], &[], &["--por"]) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
@@ -339,7 +356,7 @@ fn cmd_verify_req(args: &[String]) -> u8 {
         }
     };
     if parsed.positionals.len() != 1 {
-        eprintln!("usage: concir verify-req <file.cir>");
+        eprintln!("usage: concir verify-req <file.cir> [--por]");
         return 2;
     }
     let Ok(unit) = load_unit(&parsed.positionals[0]) else {
@@ -356,7 +373,12 @@ fn cmd_verify_req(args: &[String]) -> u8 {
             return 2;
         }
     };
-    let graph = explore_pn(&pn_req, ExplorationBounds::default());
+    let graph = explore_for_verifies(
+        &pn_req,
+        ExplorationBounds::default(),
+        &spec.verifies,
+        parsed.has("--por"),
+    );
     let rep = verify_pn_obligations(&pn_req, &graph, &spec.verifies);
     println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
     verdict_exit(&rep.overall)
@@ -393,7 +415,7 @@ fn cmd_verify_domain(args: &[String]) -> u8 {
 }
 
 fn cmd_verify_design(args: &[String]) -> u8 {
-    let parsed = match parse_args(args, &["--solver", "--format"], &[], &[]) {
+    let parsed = match parse_args(args, &["--solver", "--format"], &[], &["--por"]) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
@@ -401,7 +423,7 @@ fn cmd_verify_design(args: &[String]) -> u8 {
         }
     };
     if parsed.positionals.len() != 1 {
-        eprintln!("usage: concir verify-design <file.cir> [--solver auto|z3|cvc5] [--format json|sarif]");
+        eprintln!("usage: concir verify-design <file.cir> [--solver auto|z3|cvc5] [--por] [--format json|sarif]");
         return 2;
     }
     let path = &parsed.positionals[0];
@@ -446,7 +468,7 @@ fn cmd_verify_design(args: &[String]) -> u8 {
     let mut all_verifies = design.verifies.clone();
     all_verifies.extend(unit.verifies.iter().cloned());
 
-    let graph = explore_pn(&pn_design, bounds);
+    let graph = explore_for_verifies(&pn_design, bounds, &all_verifies, parsed.has("--por"));
     let protocol = verify_pn_obligations(&pn_design, &graph, &all_verifies);
 
     let refinement = if let Some(spec) = refined {

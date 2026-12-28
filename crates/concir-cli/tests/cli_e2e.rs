@@ -263,14 +263,14 @@ fn cli_v2_end_to_end_commands() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 
-    // 15. analyze-pn --mode all -> 3 (design has Data profile, so timed/backend report Unknown)
+    // 15. analyze-pn --mode all -> 0 (auto selects BuiltinHigherOrderBackend + joint timed-higher-order + POR + reduce)
     let out = Command::new(bin_path())
         .args(["analyze-pn", &at, "--mode", "all"])
         .output()
         .unwrap();
     assert_eq!(
         out.status.code(),
-        Some(3),
+        Some(0),
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
@@ -278,7 +278,40 @@ fn cli_v2_end_to_end_commands() {
     let apn_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(apn_json["invariants"]["p_semiflows"].is_array());
     assert!(apn_json["timed"].is_object());
-    assert!(apn_json["backend"].is_object());
+    assert_eq!(apn_json["backend"]["backend"], "unipn-builtin-higher-order");
+    assert_eq!(apn_json["backend_selected"], "unipn-builtin-higher-order");
+    assert_eq!(apn_json["por"]["complete"], true);
+    assert_eq!(apn_json["por"]["verdict"]["status"], "pass");
+    assert!(apn_json["reduce"].is_object());
+
+    for extra_mode in ["timed-higher-order", "por", "reduce"] {
+        let out = Command::new(bin_path())
+            .args(["analyze-pn", &at, "--mode", extra_mode])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "mode={extra_mode}: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // verify-req --por and verify-design --por --solver z3 -> 0
+    let out = Command::new(bin_path())
+        .args(["verify-req", &at, "--por"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+
+    let out = Command::new(bin_path())
+        .args(["verify-design", &at, "--por", "--solver", "z3"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+    let vd_por: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(vd_por["overall"]["status"], "pass");
 
     // 16. export-pn --format unipn-json emits unipn-model/3 envelope
     let out = Command::new(bin_path())
@@ -327,13 +360,48 @@ fn cli_v2_end_to_end_commands() {
         .any(|r| r["level"] == "warning" && r["properties"]["soundness_boundary"].is_object()));
 
     let out = Command::new(bin_path())
-        .args(["analyze-pn", &at, "--mode", "all", "--format", "sarif"])
+        .args([
+            "analyze-pn",
+            &at,
+            "--mode",
+            "backend",
+            "--backend",
+            "lpn",
+            "--format",
+            "sarif",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
     let apn_sarif: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(apn_sarif["version"], "2.1.0");
     assert!(apn_sarif["runs"][0]["properties"]["degradations"].is_object());
+
+    let out = Command::new(bin_path())
+        .args([
+            "analyze-pn",
+            buggy_path.to_str().unwrap(),
+            "--mode",
+            "por",
+            "--format",
+            "sarif",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let buggy_por_sarif: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(buggy_por_sarif["version"], "2.1.0");
+    assert!(buggy_por_sarif["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["ruleId"] == "concir/protocol" && r["level"] == "error"));
 
     let _ = fs::remove_dir_all(&tmp);
 }

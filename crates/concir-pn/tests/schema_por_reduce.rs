@@ -5,13 +5,13 @@ use concir_core::interfaces::{ActionLabel, DialectVerifier};
 use concir_core::loc::{FileId, Location, Span};
 use concir_core::ty::Type;
 use concir_core::verdict::{ApproximationKind, Verdict};
-use concir_dialects::spec::{VerifyBlock, VerifyRule, VerifyRuleKind};
+use concir_dialects::spec::{TemporalFormula, VerifyBlock, VerifyRule, VerifyRuleKind};
 use concir_pn::{
-    explore_pn, explore_pn_with_por, export_external, from_universal_model, import_external,
-    reduce_concir_net, to_universal_model, verify_pn_obligations, ArcDir, ConcirGuard,
-    ConcirGuardCtx, ConcirNet, ConcirStepEvent, ConcirTransitionSystem, ConcirUpdate,
-    ConcirUpdateCtx, ConcirUpdateError, ExplorationBounds, ExternalFormat, PlaceRole, PnModule,
-    PnUpdate, PnVarDecl, Profile, RwFootprint,
+    concir_por_visible_for_blocks, explore_pn, explore_pn_with_por, export_external,
+    from_universal_model, import_external, reduce_concir_net, to_universal_model,
+    verify_pn_obligations, ArcDir, ConcirGuard, ConcirGuardCtx, ConcirNet, ConcirStepEvent,
+    ConcirTransitionSystem, ConcirUpdate, ConcirUpdateCtx, ConcirUpdateError, ExplorationBounds,
+    ExternalFormat, PlaceRole, PnModule, PnUpdate, PnVarDecl, Profile, RwFootprint,
 };
 use unipn::analysis::{
     AnalysisConfig, BuiltinExplorer, ObservableTransitionSystem, PorPreservation, StateExplorer,
@@ -681,4 +681,183 @@ fn explore_pn_unifies_with_concir_transition_system_on_depth_faults_and_zero_wei
         .reasons
         .iter()
         .any(|r| r.kind == "invalid_time_window"));
+}
+
+#[test]
+fn concir_por_visible_for_blocks_guards_ctl_and_next_and_preserves_obligations() {
+    let mut net = PnModule::new("por_vis_blocks", [Profile::Pt, Profile::Data]);
+    net.add_var(
+        "flag",
+        Type::Bool,
+        parse_expr("false").unwrap(),
+        loc(1),
+    );
+    net.add_var(
+        "ready",
+        Type::Bool,
+        parse_expr("false").unwrap(),
+        loc(2),
+    );
+    let p_a0 = net.add_place("a0", PlaceRole::Control, Some("a".into()), 1, None, loc(3));
+    let p_a1 = net.add_place("a1", PlaceRole::ControlEnd, Some("a".into()), 0, None, loc(4));
+    let p_b0 = net.add_place("b0", PlaceRole::Control, Some("b".into()), 1, None, loc(5));
+    let p_b1 = net.add_place("b1", PlaceRole::ControlEnd, Some("b".into()), 0, None, loc(6));
+
+    let t_a = net.add_transition(
+        "a_flip_flag",
+        ActionLabel::Tau,
+        None,
+        vec![PnUpdate {
+            target: "flag".into(),
+            expr: parse_expr("true").unwrap(),
+        }],
+        RwFootprint {
+            reads: Vec::new(),
+            writes: vec!["flag".into()],
+        },
+        loc(7),
+    );
+    let t_b = net.add_transition(
+        "b_set_ready",
+        ActionLabel::Tau,
+        None,
+        vec![PnUpdate {
+            target: "ready".into(),
+            expr: parse_expr("true").unwrap(),
+        }],
+        RwFootprint {
+            reads: Vec::new(),
+            writes: vec!["ready".into()],
+        },
+        loc(8),
+    );
+    net.add_arc(p_a0, t_a, ArcDir::In, 1);
+    net.add_arc(p_a1, t_a, ArcDir::Out, 1);
+    net.add_arc(p_b0, t_b, ArcDir::In, 1);
+    net.add_arc(p_b1, t_b, ArcDir::Out, 1);
+
+    let ctl_block = vec![VerifyBlock {
+        name: None,
+        rules: vec![VerifyRule {
+            id: Some("ctl_rule".into()),
+            kind: VerifyRuleKind::Ctl {
+                formula: TemporalFormula::EF(Box::new(TemporalFormula::Atom(
+                    parse_expr("flag").unwrap(),
+                ))),
+            },
+            non_vacuous: false,
+            loc: loc(10),
+        }],
+        loc: loc(10),
+    }];
+    assert!(concir_por_visible_for_blocks(&net, &ctl_block).is_none());
+
+    let next_ltl_block = vec![VerifyBlock {
+        name: None,
+        rules: vec![VerifyRule {
+            id: Some("ltl_x".into()),
+            kind: VerifyRuleKind::Ltl {
+                formula: TemporalFormula::X(Box::new(TemporalFormula::Atom(
+                    parse_expr("flag").unwrap(),
+                ))),
+                fairness: Vec::new(),
+            },
+            non_vacuous: false,
+            loc: loc(11),
+        }],
+        loc: loc(11),
+    }];
+    assert!(concir_por_visible_for_blocks(&net, &next_ltl_block).is_none());
+
+    let ax_ltl_block = vec![VerifyBlock {
+        name: None,
+        rules: vec![VerifyRule {
+            id: Some("ltl_ax".into()),
+            kind: VerifyRuleKind::Ltl {
+                formula: TemporalFormula::AX(Box::new(TemporalFormula::Atom(
+                    parse_expr("flag").unwrap(),
+                ))),
+                fairness: Vec::new(),
+            },
+            non_vacuous: false,
+            loc: loc(11),
+        }],
+        loc: loc(11),
+    }];
+    assert!(concir_por_visible_for_blocks(&net, &ax_ltl_block).is_none());
+
+    let path_var_block = vec![VerifyBlock {
+        name: None,
+        rules: vec![VerifyRule {
+            id: Some("path_goal".into()),
+            kind: VerifyRuleKind::Reachable {
+                goals: vec![parse_expr("M::flag").unwrap()],
+            },
+            non_vacuous: false,
+            loc: loc(11),
+        }],
+        loc: loc(11),
+    }];
+    assert!(
+        concir_por_visible_for_blocks(&net, &path_var_block)
+            .expect("expected Some(vis) for 2-segment path variable")
+            .contains(&t_a)
+    );
+
+    let mixed_blocks = vec![VerifyBlock {
+        name: None,
+        rules: vec![
+            VerifyRule {
+                id: Some("inv_flag".into()),
+                kind: VerifyRuleKind::Invariant {
+                    scope: Vec::new(),
+                    expr: parse_expr("flag == false || flag == true").unwrap(),
+                },
+                non_vacuous: false,
+                loc: loc(12),
+            },
+            VerifyRule {
+                id: Some("resp".into()),
+                kind: VerifyRuleKind::Response {
+                    cause: parse_expr("flag").unwrap(),
+                    effect: parse_expr("ready").unwrap(),
+                    fairness: None,
+                },
+                non_vacuous: true,
+                loc: loc(13),
+            },
+            VerifyRule {
+                id: Some("bc".into()),
+                kind: VerifyRuleKind::BeforeCompletion {
+                    witness: parse_expr("flag").unwrap(),
+                    completion: parse_expr("ready").unwrap(),
+                    per_invocation: None,
+                },
+                non_vacuous: false,
+                loc: loc(14),
+            },
+            VerifyRule {
+                id: Some("comp_a".into()),
+                kind: VerifyRuleKind::Completes {
+                    targets: vec![vec!["a".into()]],
+                },
+                non_vacuous: false,
+                loc: loc(15),
+            },
+        ],
+        loc: loc(12),
+    }];
+
+    let vis = concir_por_visible_for_blocks(&net, &mixed_blocks).expect("expected Some(vis)");
+    assert!(vis.contains(&t_a), "expected silent writer of 'flag' to be visible");
+    assert!(vis.contains(&t_b), "expected silent writer of 'ready' to be visible");
+
+    let full_g = explore_pn(&net, ExplorationBounds::default());
+    let por_g = explore_pn_with_por(&net, ExplorationBounds::default(), PorPreservation::Liveness, &vis);
+    let full_rep = verify_pn_obligations(&net, &full_g, &mixed_blocks);
+    let por_rep = verify_pn_obligations(&net, &por_g, &mixed_blocks);
+    assert_eq!(full_rep.overall, por_rep.overall);
+    for (fr, pr) in full_rep.results.iter().zip(por_rep.results.iter()) {
+        assert_eq!(fr.verdict, pr.verdict, "mismatch on rule {}", fr.id);
+    }
 }
