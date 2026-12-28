@@ -9,10 +9,50 @@ use concir_core::loc::Location;
 use concir_core::verdict::{ApproximationKind, PropertyPolarity, SoundnessBoundary, Verdict};
 use concir_dialects::spec::{TemporalFormula, VerifyBlock, VerifyRule, VerifyRuleKind};
 use serde::{Deserialize, Serialize};
-use unipn::analysis::temporal::{check_ctl_graph, check_ltl_graph, CtlFormula, FairnessConstraint, LtlFormula};
+use unipn::analysis::temporal::{
+    ActionAtomEvaluator, AtomEvaluator, BuiltinCtlChecker, BuiltinLtlChecker,
+    BuiltinPastLtlChecker, CtlChecker, CtlFormula, FairnessConstraint, LassoTrace, LtlChecker,
+    LtlFormula, PastLtlChecker, PastLtlFormula, TemporalError,
+};
+use unipn::analysis::{ActionTransition, StateGraph};
 
-use crate::explore::{ExploredGraph, PnValueEnv, WitnessAnimation, WitnessStep};
+use crate::explore::{
+    make_witness_step, state_has_active_control, ExploredGraph, PnState, PnValueEnv,
+    WitnessAnimation, WitnessStep,
+};
 use crate::model::PnModule;
+
+/// Atomic proposition oracle backed by any [`StateGraph`] whose states are [`PnState`].
+pub struct PnAtomEvaluator<'a, G: StateGraph<State = PnState>> {
+    pub net: &'a PnModule,
+    pub graph: &'a G,
+}
+
+impl<G: StateGraph<State = PnState>> AtomEvaluator<CoreExpr> for PnAtomEvaluator<'_, G> {
+    fn eval_state(&self, state: usize, atom: &CoreExpr) -> bool {
+        self.graph
+            .state(state)
+            .is_some_and(|st| eval_bool_state(self.net, st, atom))
+    }
+
+    fn format_atom(&self, atom: &CoreExpr) -> String {
+        atom.to_string()
+    }
+}
+
+impl<G: StateGraph<State = PnState>> ActionAtomEvaluator<G::Action, CoreExpr>
+    for PnAtomEvaluator<'_, G>
+{
+    fn eval_action_step(
+        &self,
+        from: usize,
+        _action: &G::Action,
+        _to: usize,
+        atom: &CoreExpr,
+    ) -> bool {
+        self.eval_state(from, atom)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleVerifyResult {
@@ -42,7 +82,8 @@ pub struct PnVerifyReport {
     pub witness_animations: Vec<WitnessAnimation>,
 }
 
-/// Evaluate all protocol obligations inside `blocks` against `(net, graph)`.
+/// Evaluate all protocol obligations inside `blocks` against `(net, graph)`
+/// using UniPN's built-in CTL, LTL, and past-time LTL checkers.
 ///
 /// SMT critical-section rules (`conserves`, `monotonic`) are marked `deferred_to_smt = true`
 /// so they are never silently dropped or falsely reported as model-checked.
@@ -51,14 +92,65 @@ pub fn verify_pn_obligations(
     graph: &ExploredGraph,
     blocks: &[VerifyBlock],
 ) -> PnVerifyReport {
-    let kripke = graph.kripke_edges();
+    verify_pn_obligations_with(
+        net,
+        graph,
+        &graph.boundary,
+        &graph.witness_animations,
+        blocks,
+        &BuiltinCtlChecker,
+        &BuiltinLtlChecker,
+        &BuiltinPastLtlChecker,
+    )
+}
+
+/// Evaluate all protocol obligations inside `blocks` against any [`StateGraph`]
+/// using caller-supplied [`CtlChecker`], [`LtlChecker`], and [`PastLtlChecker`]
+/// implementations.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_pn_obligations_with<G, C, L, P>(
+    net: &PnModule,
+    graph: &G,
+    boundary: &SoundnessBoundary,
+    witness_animations: &[WitnessAnimation],
+    blocks: &[VerifyBlock],
+    ctl_checker: &C,
+    ltl_checker: &L,
+    past_checker: &P,
+) -> PnVerifyReport
+where
+    G: StateGraph<State = PnState>,
+    G::Action: ActionTransition,
+    C: CtlChecker<G>,
+    L: LtlChecker<G>,
+    P: PastLtlChecker<G>,
+{
+    let mut effective_boundary = boundary.clone();
+    if graph.is_truncated() && effective_boundary.complete {
+        effective_boundary.push_reason(
+            "state_space_truncated",
+            "state graph reported truncation",
+            Location::Unknown,
+        );
+    }
+    let eval = PnAtomEvaluator { net, graph };
     let approx = net.envelope.degradations.overall_approx();
     let mut results = Vec::new();
-    let mut overall = Verdict::sound_pass(&graph.boundary, approx, PropertyPolarity::Safety);
+    let mut overall = Verdict::sound_pass(&effective_boundary, approx, PropertyPolarity::Safety);
 
     for block in blocks {
         for rule in &block.rules {
-            let res = check_rule(net, graph, &kripke, rule, approx);
+            let res = check_rule(
+                net,
+                graph,
+                &effective_boundary,
+                &eval,
+                ctl_checker,
+                ltl_checker,
+                past_checker,
+                rule,
+                approx,
+            );
             if !res.deferred_to_smt {
                 match &res.verdict {
                     Verdict::Fail { .. } => {
@@ -80,25 +172,21 @@ pub fn verify_pn_obligations(
 
     PnVerifyReport {
         overall,
-        complete: graph.boundary.complete,
-        states_explored: graph.states.len(),
-        transitions_explored: graph.edges.len(),
-        boundary: graph.boundary.clone(),
+        complete: effective_boundary.complete,
+        states_explored: graph.state_count(),
+        transitions_explored: graph.edge_count(),
+        boundary: effective_boundary,
         results,
-        witness_animations: graph.witness_animations.clone(),
+        witness_animations: witness_animations.to_vec(),
     }
 }
 
-fn eval_bool_checked(
+fn eval_bool_checked_state(
     net: &PnModule,
-    graph: &ExploredGraph,
-    sidx: usize,
+    state: &PnState,
     expr: &CoreExpr,
 ) -> Result<bool, EvalError> {
-    let env = PnValueEnv {
-        net,
-        state: &graph.states[sidx],
-    };
+    let env = PnValueEnv { net, state };
     match eval_expr(expr, &env)? {
         Value::Bool(b) => Ok(b),
         other => Err(EvalError::TypeMismatch(format!(
@@ -107,8 +195,75 @@ fn eval_bool_checked(
     }
 }
 
-fn eval_bool(net: &PnModule, graph: &ExploredGraph, sidx: usize, expr: &CoreExpr) -> bool {
-    matches!(eval_bool_checked(net, graph, sidx, expr), Ok(true))
+fn eval_bool_state(net: &PnModule, state: &PnState, expr: &CoreExpr) -> bool {
+    matches!(eval_bool_checked_state(net, state, expr), Ok(true))
+}
+
+fn action_trace_to_steps<A: ActionTransition>(net: &PnModule, actions: &[A]) -> Vec<WitnessStep> {
+    actions
+        .iter()
+        .filter_map(|act| net.transitions.get(act.transition_id().index()))
+        .map(make_witness_step)
+        .collect()
+}
+
+/// Decode a CTL/LTL [`LassoTrace`] whose `prefix_edges` and `cycle_edges` store
+/// `TransitionId::index()` values.
+fn lasso_transition_steps(net: &PnModule, trace: &LassoTrace) -> Vec<WitnessStep> {
+    trace
+        .prefix_edges
+        .iter()
+        .chain(trace.cycle_edges.iter())
+        .filter_map(|&tr_idx| net.transitions.get(tr_idx))
+        .map(make_witness_step)
+        .collect()
+}
+
+/// Decode a past-time LTL [`LassoTrace`] whose `prefix_edges` store 0-based
+/// local indices into `graph.out_edges_vec(src)`.
+fn past_lasso_witness_steps<G>(
+    net: &PnModule,
+    graph: &G,
+    trace: &LassoTrace,
+) -> Vec<WitnessStep>
+where
+    G: StateGraph,
+    G::Action: ActionTransition,
+{
+    let mut steps = Vec::new();
+    for (i, &local_edge_idx) in trace.prefix_edges.iter().enumerate() {
+        let Some(&src) = trace.prefix_states.get(i) else {
+            break;
+        };
+        let out = graph.out_edges_vec(src);
+        if let Some((_, act)) = out.get(local_edge_idx)
+            && let Some(tr) = net.transitions.get(act.transition_id().index())
+        {
+            steps.push(make_witness_step(tr));
+        }
+    }
+    steps
+}
+
+fn temporal_error_result(
+    id: String,
+    kind: String,
+    boundary: &SoundnessBoundary,
+    loc: Location,
+    err: TemporalError,
+) -> RuleVerifyResult {
+    let mut bnd = boundary.clone();
+    bnd.push_reason("temporal_checker_error", err.to_string(), loc.clone());
+    RuleVerifyResult {
+        id,
+        kind,
+        verdict: Verdict::unknown(bnd, err.to_string()),
+        detail: err.to_string(),
+        vacuous: false,
+        deferred_to_smt: false,
+        witness_steps: Vec::new(),
+        loc,
+    }
 }
 
 fn qualify_scoped_expr(expr: &CoreExpr, scope: &[String], net: &PnModule) -> CoreExpr {
@@ -258,19 +413,31 @@ fn has_reachable_non_accepting_cycle(
     false
 }
 
-fn check_rule(
+#[allow(clippy::too_many_arguments)]
+fn check_rule<G, C, L, P>(
     net: &PnModule,
-    graph: &ExploredGraph,
-    kripke: &[(usize, usize, usize)],
+    graph: &G,
+    boundary: &SoundnessBoundary,
+    eval: &PnAtomEvaluator<'_, G>,
+    ctl_checker: &C,
+    ltl_checker: &L,
+    past_checker: &P,
     rule: &VerifyRule,
     approx: ApproximationKind,
-) -> RuleVerifyResult {
+) -> RuleVerifyResult
+where
+    G: StateGraph<State = PnState>,
+    G::Action: ActionTransition,
+    C: CtlChecker<G>,
+    L: LtlChecker<G>,
+    P: PastLtlChecker<G>,
+{
     let id = rule.obligation_id().to_string();
     let kind = rule.kind.variant_name().to_string();
     match &rule.kind {
         VerifyRuleKind::DeadlockFree => {
             if !matches!(approx, ApproximationKind::Exact | ApproximationKind::Extension) {
-                let mut bnd = graph.boundary.clone();
+                let mut bnd = boundary.clone();
                 bnd.push_reason(
                     "unsound_approximation",
                     format!("{approx:?} cannot soundly verify deadlock_free"),
@@ -290,25 +457,39 @@ fn check_rule(
                     loc: rule.loc.clone(),
                 };
             }
-            if let Some(&bad) = graph.deadlock_states.first() {
+            let deadlocks: Vec<usize> = graph
+                .blocked_states()
+                .iter()
+                .copied()
+                .filter(|&s| {
+                    graph
+                        .state(s)
+                        .is_some_and(|st| state_has_active_control(net, st))
+                })
+                .collect();
+            if let Some(&bad) = deadlocks.first() {
+                let tokens = graph
+                    .state(bad)
+                    .map(|st| st.tokens.as_slice())
+                    .unwrap_or(&[]);
                 RuleVerifyResult {
                     id,
                     kind,
                     verdict: Verdict::fail(
-                        format!("reachable deadlock at state #{bad} (tokens={:?})", graph.states[bad].tokens),
+                        format!("reachable deadlock at state #{bad} (tokens={tokens:?})"),
                         rule.loc.clone(),
                     ),
-                    detail: format!("{} deadlock state(s) found", graph.deadlock_states.len()),
+                    detail: format!("{} deadlock state(s) found", deadlocks.len()),
                     vacuous: false,
                     deferred_to_smt: false,
-                    witness_steps: graph.trace_to(net, bad),
+                    witness_steps: action_trace_to_steps(net, &graph.trace_to(bad)),
                     loc: rule.loc.clone(),
                 }
             } else {
                 RuleVerifyResult {
                     id,
                     kind,
-                    verdict: Verdict::sound_pass(&graph.boundary, approx, PropertyPolarity::Safety),
+                    verdict: Verdict::sound_pass(boundary, approx, PropertyPolarity::Safety),
                     detail: "no reachable deadlock states".into(),
                     vacuous: false,
                     deferred_to_smt: false,
@@ -323,7 +504,7 @@ fn check_rule(
                     id,
                     kind,
                     verdict: Verdict::unknown(
-                        graph.boundary.clone(),
+                        boundary.clone(),
                         "contains pre(...); deferred to concir-smt critical-section check",
                     ),
                     detail: "contains pre(...); deferred to concir-smt critical-section check".into(),
@@ -338,18 +519,18 @@ fn check_rule(
             let mut eval_err: Option<(usize, EvalError)> = None;
             let mut violated: Option<usize> = None;
             let mut checked = 0usize;
-            for s in 0..graph.states.len() {
+            for s in 0..graph.state_count() {
+                let Some(st) = graph.state(s) else {
+                    continue;
+                };
                 if is_bounds && !scope.is_empty() {
-                    let env = PnValueEnv {
-                        net,
-                        state: &graph.states[s],
-                    };
+                    let env = PnValueEnv { net, state: st };
                     if scope.iter().any(|l| env.is_held(l).unwrap_or(false)) {
                         continue;
                     }
                 }
                 checked += 1;
-                match eval_bool_checked(net, graph, s, &q_expr) {
+                match eval_bool_checked_state(net, st, &q_expr) {
                     Ok(true) => {}
                     Ok(false) => {
                         violated = Some(s);
@@ -362,21 +543,22 @@ fn check_rule(
                 }
             }
             if let Some(bad) = violated {
+                let vars = graph.state(bad).map(|st| &st.vars);
                 RuleVerifyResult {
                     id,
                     kind,
                     verdict: Verdict::fail(
-                        format!("invariant '{expr}' violated at state #{bad}: {:?}", graph.states[bad].vars),
+                        format!("invariant '{expr}' violated at state #{bad}: {vars:?}"),
                         rule.loc.clone(),
                     ),
                     detail: format!("violated at state #{bad}"),
                     vacuous: false,
                     deferred_to_smt: false,
-                    witness_steps: graph.trace_to(net, bad),
+                    witness_steps: action_trace_to_steps(net, &graph.trace_to(bad)),
                     loc: rule.loc.clone(),
                 }
             } else if let Some((s, err)) = eval_err {
-                let mut bnd = graph.boundary.clone();
+                let mut bnd = boundary.clone();
                 bnd.push_reason("eval_error", err.to_string(), rule.loc.clone());
                 RuleVerifyResult {
                     id,
@@ -395,7 +577,7 @@ fn check_rule(
                 RuleVerifyResult {
                     id,
                     kind,
-                    verdict: Verdict::sound_pass(&graph.boundary, approx, PropertyPolarity::Safety),
+                    verdict: Verdict::sound_pass(boundary, approx, PropertyPolarity::Safety),
                     detail: format!("'{expr}' holds on {checked} checked state(s)"),
                     vacuous: false,
                     deferred_to_smt: false,
@@ -408,7 +590,7 @@ fn check_rule(
             id,
             kind,
             verdict: Verdict::unknown(
-                graph.boundary.clone(),
+                boundary.clone(),
                 "deferred to concir-smt critical-section prover (M4)",
             ),
             detail: "SMT domain invariant deferred to M4 concir-smt".into(),
@@ -420,30 +602,26 @@ fn check_rule(
         VerifyRuleKind::Reachable { goals } => {
             let missing: Vec<String> = goals
                 .iter()
-                .filter(|g| !(0..graph.states.len()).any(|s| eval_bool(net, graph, s, g)))
+                .filter(|g| !(0..graph.state_count()).any(|s| eval.eval_state(s, g)))
                 .map(ToString::to_string)
                 .collect();
             if missing.is_empty() {
                 RuleVerifyResult {
                     id,
                     kind,
-                    verdict: Verdict::sound_pass(
-                        &graph.boundary,
-                        approx,
-                        PropertyPolarity::Liveness,
-                    ),
+                    verdict: Verdict::sound_pass(boundary, approx, PropertyPolarity::Liveness),
                     detail: "all goals are reachable".into(),
                     vacuous: false,
                     deferred_to_smt: false,
                     witness_steps: Vec::new(),
                     loc: rule.loc.clone(),
                 }
-            } else if !graph.boundary.complete {
+            } else if !boundary.complete {
                 RuleVerifyResult {
                     id,
                     kind,
                     verdict: Verdict::unknown(
-                        graph.boundary.clone(),
+                        boundary.clone(),
                         format!("unreachable within truncated bounds: {}", missing.join(", ")),
                     ),
                     detail: format!("unseen within truncated search: {}", missing.join(", ")),
@@ -473,11 +651,11 @@ fn check_rule(
                 .iter()
                 .map(|t| t.join("::"))
                 .filter(|name| {
-                    !(0..graph.states.len()).any(|s| {
-                        let env = PnValueEnv {
-                            net,
-                            state: &graph.states[s],
+                    !(0..graph.state_count()).any(|s| {
+                        let Some(st) = graph.state(s) else {
+                            return false;
                         };
+                        let env = PnValueEnv { net, state: st };
                         env.is_done(name).unwrap_or(false)
                     })
                 })
@@ -486,23 +664,19 @@ fn check_rule(
                 RuleVerifyResult {
                     id,
                     kind,
-                    verdict: Verdict::sound_pass(
-                        &graph.boundary,
-                        approx,
-                        PropertyPolarity::Liveness,
-                    ),
+                    verdict: Verdict::sound_pass(boundary, approx, PropertyPolarity::Liveness),
                     detail: "all target tasks can complete".into(),
                     vacuous: false,
                     deferred_to_smt: false,
                     witness_steps: Vec::new(),
                     loc: rule.loc.clone(),
                 }
-            } else if !graph.boundary.complete {
+            } else if !boundary.complete {
                 RuleVerifyResult {
                     id,
                     kind,
                     verdict: Verdict::unknown(
-                        graph.boundary.clone(),
+                        boundary.clone(),
                         format!("incomplete exploration for completes: {}", missing.join(", ")),
                     ),
                     detail: format!("unseen completion(s): {}", missing.join(", ")),
@@ -546,23 +720,18 @@ fn check_rule(
                     },
                 ],
             };
-            let res = check_ltl_graph(
-                graph.states.len(),
-                0,
-                kripke,
-                &formula,
-                &[],
-                |s, a| eval_bool(net, graph, s, a),
-                |a| a.to_string(),
-            );
-            let eff_reached = (0..graph.states.len()).any(|s| eval_bool(net, graph, s, effect));
+            let res = match ltl_checker.check_ltl(graph, &formula, &[], eval) {
+                Ok(r) => r,
+                Err(err) => return temporal_error_result(id, kind, boundary, rule.loc.clone(), err),
+            };
+            let eff_reached = (0..graph.state_count()).any(|s| eval.eval_state(s, effect));
             if !res.satisfied {
-                if !graph.boundary.complete {
+                if !boundary.complete {
                     return RuleVerifyResult {
                         id,
                         kind,
                         verdict: Verdict::unknown(
-                            graph.boundary.clone(),
+                            boundary.clone(),
                             "precedence check inconclusive on incomplete/truncated graph",
                         ),
                         detail: "inconclusive".into(),
@@ -572,6 +741,11 @@ fn check_rule(
                         loc: rule.loc.clone(),
                     };
                 }
+                let witness_steps = res
+                    .trace
+                    .as_ref()
+                    .map(|t| lasso_transition_steps(net, t))
+                    .unwrap_or_default();
                 RuleVerifyResult {
                     id,
                     kind,
@@ -582,17 +756,17 @@ fn check_rule(
                     detail: "precedence violated".into(),
                     vacuous: false,
                     deferred_to_smt: false,
-                    witness_steps: Vec::new(),
+                    witness_steps,
                     loc: rule.loc.clone(),
                 }
             } else if rule.non_vacuous && !eff_reached {
-                let verdict = if graph.boundary.complete {
+                let verdict = if boundary.complete {
                     Verdict::fail(
                         format!("precedence is vacuously true: '{effect}' is never reachable"),
                         rule.loc.clone(),
                     )
                 } else {
-                    Verdict::unknown(graph.boundary.clone(), "effect unseen in truncated search")
+                    Verdict::unknown(boundary.clone(), "effect unseen in truncated search")
                 };
                 RuleVerifyResult {
                     id,
@@ -608,11 +782,7 @@ fn check_rule(
                 RuleVerifyResult {
                     id,
                     kind,
-                    verdict: Verdict::sound_pass(
-                        &graph.boundary,
-                        approx,
-                        PropertyPolarity::Liveness,
-                    ),
+                    verdict: Verdict::sound_pass(boundary, approx, PropertyPolarity::Liveness),
                     detail: "precedence holds (non-vacuous)".into(),
                     vacuous: false,
                     deferred_to_smt: false,
@@ -629,10 +799,14 @@ fn check_rule(
             let mut prod_idx: Vec<usize> = Vec::new();
             let mut prod_state: Vec<usize> = Vec::new();
             let mut prod_edges: Vec<(usize, usize)> = Vec::new();
-            let mut stack = vec![0usize];
-            node_index.insert((0, 0), 0);
-            prod_state.push(0);
-            prod_idx.push(0);
+            let mut stack = Vec::new();
+            let init = graph.initial_state();
+            if init < graph.state_count() {
+                node_index.insert((init, 0), 0);
+                prod_state.push(init);
+                prod_idx.push(0);
+                stack.push(0usize);
+            }
 
             while let Some(pid) = stack.pop() {
                 let s = prod_state[pid];
@@ -640,31 +814,33 @@ fn check_rule(
                 if idx == steps.len() {
                     matched_terminal = true;
                 }
-                if graph.out_edges[s].is_empty() && idx < steps.len() {
+                let out = graph.out_edges_vec(s);
+                if out.is_empty() && idx < steps.len() {
                     any_violated = true;
                 }
-                for &ei in &graph.out_edges[s] {
-                    let edge = &graph.edges[ei];
-                    let tr = &net.transitions[edge.transition];
+                for (dst, act) in out {
+                    let Some(tr) = net.transitions.get(act.transition_id().index()) else {
+                        continue;
+                    };
                     let next_idx = if idx < steps.len() && matches_action(&tr.label, &steps[idx]) {
                         idx + 1
                     } else if idx < steps.len()
                         && steps[idx + 1..].iter().any(|p| matches_action(&tr.label, p))
                     {
                         if out_of_order.is_none() {
-                            out_of_order = Some((edge.to, tr.name.clone()));
+                            out_of_order = Some((dst, tr.name.clone()));
                         }
                         any_violated = true;
                         idx
                     } else {
                         idx
                     };
-                    let next_pid = if let Some(&existing) = node_index.get(&(edge.to, next_idx)) {
+                    let next_pid = if let Some(&existing) = node_index.get(&(dst, next_idx)) {
                         existing
                     } else {
                         let nid = prod_state.len();
-                        node_index.insert((edge.to, next_idx), nid);
-                        prod_state.push(edge.to);
+                        node_index.insert((dst, next_idx), nid);
+                        prod_state.push(dst);
                         prod_idx.push(next_idx);
                         stack.push(nid);
                         nid
@@ -692,29 +868,25 @@ fn check_rule(
                     detail: format!("out-of-order transition '{tr_name}'"),
                     vacuous: false,
                     deferred_to_smt: false,
-                    witness_steps: graph.trace_to(net, bad_s),
+                    witness_steps: action_trace_to_steps(net, &graph.trace_to(bad_s)),
                     loc: rule.loc.clone(),
                 }
             } else if !any_violated && (matched_terminal || !rule.non_vacuous) {
                 RuleVerifyResult {
                     id,
                     kind,
-                    verdict: Verdict::sound_pass(
-                        &graph.boundary,
-                        approx,
-                        PropertyPolarity::Liveness,
-                    ),
+                    verdict: Verdict::sound_pass(boundary, approx, PropertyPolarity::Liveness),
                     detail: "action sequence satisfied".into(),
                     vacuous: !matched_terminal,
                     deferred_to_smt: false,
                     witness_steps: Vec::new(),
                     loc: rule.loc.clone(),
                 }
-            } else if !graph.boundary.complete {
+            } else if !boundary.complete {
                 RuleVerifyResult {
                     id,
                     kind,
-                    verdict: Verdict::unknown(graph.boundary.clone(), "truncated order check"),
+                    verdict: Verdict::unknown(boundary.clone(), "truncated order check"),
                     detail: "truncated".into(),
                     vacuous: false,
                     deferred_to_smt: false,
@@ -754,72 +926,111 @@ fn check_rule(
                     }),
                 }),
             };
-            let fc = fairness.as_ref().map(|f| translate_fairness(std::slice::from_ref(f))).unwrap_or_default();
-            let res = check_ltl_graph(
-                graph.states.len(),
-                0,
-                kripke,
-                &formula,
-                &fc,
-                |s, a| eval_bool(net, graph, s, a),
-                |a| a.to_string(),
-            );
-            let verdict = if !graph.boundary.complete {
-                Verdict::unknown(
-                    graph.boundary.clone(),
-                    format!("response '{cause} ~> {effect}' inconclusive on incomplete/truncated graph"),
+            let fc = fairness
+                .as_ref()
+                .map(|f| translate_fairness(std::slice::from_ref(f)))
+                .unwrap_or_default();
+            let res = match ltl_checker.check_ltl(graph, &formula, &fc, eval) {
+                Ok(r) => r,
+                Err(err) => return temporal_error_result(id, kind, boundary, rule.loc.clone(), err),
+            };
+            let (verdict, witness_steps) = if !boundary.complete {
+                (
+                    Verdict::unknown(
+                        boundary.clone(),
+                        format!(
+                            "response '{cause} ~> {effect}' inconclusive on incomplete/truncated graph"
+                        ),
+                    ),
+                    Vec::new(),
                 )
             } else if !res.satisfied {
-                Verdict::fail(format!("response '{cause} ~> {effect}' violated"), rule.loc.clone())
+                (
+                    Verdict::fail(
+                        format!("response '{cause} ~> {effect}' violated"),
+                        rule.loc.clone(),
+                    ),
+                    res.trace
+                        .as_ref()
+                        .map(|t| lasso_transition_steps(net, t))
+                        .unwrap_or_default(),
+                )
             } else if rule.non_vacuous && res.vacuous {
-                Verdict::fail(
-                    format!("response vacuously true: '{cause}' never reached"),
-                    rule.loc.clone(),
+                (
+                    Verdict::fail(
+                        format!("response vacuously true: '{cause}' never reached"),
+                        rule.loc.clone(),
+                    ),
+                    Vec::new(),
                 )
             } else {
-                Verdict::sound_pass(&graph.boundary, approx, PropertyPolarity::Liveness)
+                (
+                    Verdict::sound_pass(boundary, approx, PropertyPolarity::Liveness),
+                    Vec::new(),
+                )
             };
             RuleVerifyResult {
                 id,
                 kind,
                 verdict,
-                detail: if res.satisfied { "response holds" } else { "response failed" }.into(),
+                detail: if res.satisfied {
+                    "response holds"
+                } else {
+                    "response failed"
+                }
+                .into(),
                 vacuous: res.vacuous,
                 deferred_to_smt: false,
-                witness_steps: Vec::new(),
+                witness_steps,
                 loc: rule.loc.clone(),
             }
         }
         VerifyRuleKind::Ctl { formula } => {
             let ctl = to_unipn_ctl(formula);
-            let res = check_ctl_graph(
-                graph.states.len(),
-                0,
-                kripke,
-                &ctl,
-                |s, a| eval_bool(net, graph, s, a),
-                |a| a.to_string(),
-            );
-            let verdict = if !graph.boundary.complete {
-                Verdict::unknown(
-                    graph.boundary.clone(),
-                    "CTL check inconclusive on incomplete/truncated graph",
+            let res = match ctl_checker.check_ctl(graph, &ctl, &[], eval) {
+                Ok(r) => r,
+                Err(err) => return temporal_error_result(id, kind, boundary, rule.loc.clone(), err),
+            };
+            let (verdict, witness_steps) = if !boundary.complete {
+                (
+                    Verdict::unknown(
+                        boundary.clone(),
+                        "CTL check inconclusive on incomplete/truncated graph",
+                    ),
+                    Vec::new(),
                 )
             } else if !res.satisfied {
-                Verdict::fail("CTL formula violated", rule.loc.clone())
+                (
+                    Verdict::fail("CTL formula violated", rule.loc.clone()),
+                    res.trace
+                        .as_ref()
+                        .map(|t| lasso_transition_steps(net, t))
+                        .unwrap_or_default(),
+                )
             } else if rule.non_vacuous && res.vacuous {
-                Verdict::fail("CTL formula vacuously satisfied", rule.loc.clone())
+                (
+                    Verdict::fail("CTL formula vacuously satisfied", rule.loc.clone()),
+                    Vec::new(),
+                )
             } else {
-                Verdict::sound_pass(&graph.boundary, approx, PropertyPolarity::Liveness)
+                (
+                    Verdict::sound_pass(boundary, approx, PropertyPolarity::Liveness),
+                    Vec::new(),
+                )
             };
             RuleVerifyResult {
                 id,
                 kind,
                 verdict,
-                detail: if res.satisfied { "CTL holds" } else { "CTL failed" }.into(),
+                detail: if res.satisfied {
+                    "CTL holds"
+                } else {
+                    "CTL failed"
+                }
+                .into(),
                 vacuous: res.vacuous,
                 deferred_to_smt: false,
-                witness_steps: Vec::new(),
+                witness_steps,
                 loc: rule.loc.clone(),
             }
         }
@@ -827,7 +1038,7 @@ fn check_rule(
             let ltl = match to_unipn_ltl(formula) {
                 Ok(f) => f,
                 Err(msg) => {
-                    let mut bnd = graph.boundary.clone();
+                    let mut bnd = boundary.clone();
                     bnd.push_reason("invalid_ltl_formula", msg.clone(), rule.loc.clone());
                     return RuleVerifyResult {
                         id,
@@ -842,51 +1053,173 @@ fn check_rule(
                 }
             };
             let fc = translate_fairness(fairness);
-            let res = check_ltl_graph(
-                graph.states.len(),
-                0,
-                kripke,
-                &ltl,
-                &fc,
-                |s, a| eval_bool(net, graph, s, a),
-                |a| a.to_string(),
-            );
-            let verdict = if !graph.boundary.complete {
-                Verdict::unknown(
-                    graph.boundary.clone(),
-                    "LTL check inconclusive on incomplete/truncated graph",
+            let res = match ltl_checker.check_ltl(graph, &ltl, &fc, eval) {
+                Ok(r) => r,
+                Err(err) => return temporal_error_result(id, kind, boundary, rule.loc.clone(), err),
+            };
+            let (verdict, witness_steps) = if !boundary.complete {
+                (
+                    Verdict::unknown(
+                        boundary.clone(),
+                        "LTL check inconclusive on incomplete/truncated graph",
+                    ),
+                    Vec::new(),
                 )
             } else if !res.satisfied {
-                Verdict::fail("LTL formula violated", rule.loc.clone())
+                (
+                    Verdict::fail("LTL formula violated", rule.loc.clone()),
+                    res.trace
+                        .as_ref()
+                        .map(|t| lasso_transition_steps(net, t))
+                        .unwrap_or_default(),
+                )
             } else if rule.non_vacuous && res.vacuous {
-                Verdict::fail("LTL formula vacuously satisfied", rule.loc.clone())
+                (
+                    Verdict::fail("LTL formula vacuously satisfied", rule.loc.clone()),
+                    Vec::new(),
+                )
             } else {
-                Verdict::sound_pass(&graph.boundary, approx, PropertyPolarity::Liveness)
+                (
+                    Verdict::sound_pass(boundary, approx, PropertyPolarity::Liveness),
+                    Vec::new(),
+                )
             };
             RuleVerifyResult {
                 id,
                 kind,
                 verdict,
-                detail: if res.satisfied { "LTL holds" } else { "LTL failed" }.into(),
+                detail: if res.satisfied {
+                    "LTL holds"
+                } else {
+                    "LTL failed"
+                }
+                .into(),
                 vacuous: res.vacuous,
                 deferred_to_smt: false,
-                witness_steps: Vec::new(),
+                witness_steps,
                 loc: rule.loc.clone(),
             }
         }
-        VerifyRuleKind::BeforeCompletion { .. } => RuleVerifyResult {
-            id,
-            kind,
-            verdict: Verdict::unknown(
-                graph.boundary.clone(),
-                "before_completion monitor is not yet implemented",
-            ),
-            detail: "unchecked before_completion rule".into(),
-            vacuous: false,
-            deferred_to_smt: false,
-            witness_steps: Vec::new(),
-            loc: rule.loc.clone(),
-        },
+        VerifyRuleKind::BeforeCompletion {
+            witness,
+            completion,
+            per_invocation,
+        } => {
+            if per_invocation.is_some() {
+                let mut bnd = boundary.clone();
+                bnd.push_reason(
+                    "per_invocation_unmodeled",
+                    "per_invocation before_completion requires per-token invocation tracking not represented by scalar PnState",
+                    rule.loc.clone(),
+                );
+                return RuleVerifyResult {
+                    id,
+                    kind,
+                    verdict: Verdict::unknown(
+                        bnd,
+                        "per_invocation before_completion is not supported on scalar PnState",
+                    ),
+                    detail: "per_invocation unmodeled".into(),
+                    vacuous: false,
+                    deferred_to_smt: false,
+                    witness_steps: Vec::new(),
+                    loc: rule.loc.clone(),
+                };
+            }
+            let past_body = PastLtlFormula::Implies {
+                lhs: Box::new(PastLtlFormula::Atom {
+                    atom: completion.clone(),
+                }),
+                rhs: Box::new(PastLtlFormula::Once {
+                    arg: Box::new(PastLtlFormula::Atom {
+                        atom: witness.clone(),
+                    }),
+                }),
+            };
+            let res = match past_checker.check_globally_past(graph, &past_body, eval) {
+                Ok(r) => r,
+                Err(err) => return temporal_error_result(id, kind, boundary, rule.loc.clone(), err),
+            };
+            if !res.satisfied {
+                if !boundary.complete {
+                    return RuleVerifyResult {
+                        id,
+                        kind,
+                        verdict: Verdict::unknown(
+                            boundary.clone(),
+                            "before_completion check inconclusive on incomplete/truncated graph",
+                        ),
+                        detail: "inconclusive".into(),
+                        vacuous: false,
+                        deferred_to_smt: false,
+                        witness_steps: Vec::new(),
+                        loc: rule.loc.clone(),
+                    };
+                }
+                let witness_steps = res
+                    .trace
+                    .as_ref()
+                    .map(|t| past_lasso_witness_steps(net, graph, t))
+                    .unwrap_or_default();
+                RuleVerifyResult {
+                    id,
+                    kind,
+                    verdict: Verdict::fail(
+                        format!("'{completion}' occurred without prior '{witness}'"),
+                        rule.loc.clone(),
+                    ),
+                    detail: "before_completion violated".into(),
+                    vacuous: false,
+                    deferred_to_smt: false,
+                    witness_steps,
+                    loc: rule.loc.clone(),
+                }
+            } else {
+                let completion_reached =
+                    (0..graph.state_count()).any(|s| eval.eval_state(s, completion));
+                if rule.non_vacuous && !completion_reached {
+                    let verdict = if boundary.complete {
+                        Verdict::fail(
+                            format!(
+                                "before_completion is vacuously true: '{completion}' is never reachable"
+                            ),
+                            rule.loc.clone(),
+                        )
+                    } else {
+                        Verdict::unknown(
+                            boundary.clone(),
+                            "completion unseen in truncated search",
+                        )
+                    };
+                    RuleVerifyResult {
+                        id,
+                        kind,
+                        verdict,
+                        detail: "vacuous before_completion".into(),
+                        vacuous: true,
+                        deferred_to_smt: false,
+                        witness_steps: Vec::new(),
+                        loc: rule.loc.clone(),
+                    }
+                } else {
+                    let polarity = if rule.non_vacuous {
+                        PropertyPolarity::Liveness
+                    } else {
+                        PropertyPolarity::Safety
+                    };
+                    RuleVerifyResult {
+                        id,
+                        kind,
+                        verdict: Verdict::sound_pass(boundary, approx, polarity),
+                        detail: "before_completion holds".into(),
+                        vacuous: false,
+                        deferred_to_smt: false,
+                        witness_steps: Vec::new(),
+                        loc: rule.loc.clone(),
+                    }
+                }
+            }
+        }
     }
 }
 

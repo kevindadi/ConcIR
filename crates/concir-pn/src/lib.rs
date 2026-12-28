@@ -78,4 +78,7 @@ pub use universal::{
     merge_unipn_degradations, to_universal_model, unipn_approx_to_concir, ExternalExport,
     ExternalFormat, ExternalImport, UniversalProvenance,
 };
-pub use verify::{verify_pn_obligations, PnVerifyReport, RuleVerifyResult};
+pub use verify::{
+    verify_pn_obligations, verify_pn_obligations_with, PnAtomEvaluator, PnVerifyReport,
+    RuleVerifyResult,
+};
