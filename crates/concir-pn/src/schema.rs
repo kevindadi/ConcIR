@@ -17,10 +17,11 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
-use concir_core::expr::{eval_expr, BuiltinFn, CoreExpr, Literal, Value, ValueEnv};
+use concir_core::expr::{eval_expr, BinaryOp, BuiltinFn, CoreExpr, Literal, UnaryOp, Value, ValueEnv};
 use concir_core::interfaces::ActionLabel;
 use concir_core::loc::Location;
 use concir_core::ty::Type;
+use concir_core::verdict::{ApproximationKind, DegradationReport};
 use serde::{Deserialize, Serialize};
 use unipn::analysis::{
     AnalysisConfig, DataVarIndependence, DuplicateSilentNetTransitionRule,
@@ -30,11 +31,11 @@ use unipn::analysis::{
     UnionIndependence,
 };
 use unipn::{
-    ArcDir as UnipnArcDir, BoundedCapacity, CapacityPolicy, ColorSort, DataStoreSpec, DataVal,
-    DegradationReport as UnipnDegradationReport, Interval, LiftToUniversal, Marking, Net,
-    NetBuilder, NodeLabel, Place, PlaceId, ProfileFlag, TimingSpec, TokenInit, Transition,
-    TransitionId, UniversalModel, UniversalPlaceExt, UniversalTransitionExt, UpperBound,
-    VariableAccess,
+    ArcDir as UnipnArcDir, BoolExpr, BoundedCapacity, CapacityPolicy, CmpOp, ColorSort,
+    DataStoreSpec, DataVal, DegradationReport as UnipnDegradationReport, Expr, Interval,
+    LiftToUniversal, Marking, Net, NetBuilder, NodeLabel, Op, Place, PlaceId, ProfileFlag,
+    TimingSpec, TokenInit, Transition, TransitionId, UniversalModel, UniversalPlaceExt,
+    UniversalTransitionExt, UpperBound, Val, VarUpdate, VariableAccess,
 };
 
 use crate::explore::{
@@ -43,8 +44,8 @@ use crate::explore::{
 };
 use crate::model::{ArcDir, PlaceRole, PnEnvelope, PnModule, PnUpdate, PnVarDecl, Profile};
 use crate::universal::{
-    concir_approx_to_unipn, format_action_label, place_role_key, value_to_data_val,
-    UniversalProvenance,
+    concir_approx_to_unipn, format_action_label, merge_unipn_degradations, place_role_key,
+    value_to_data_val, UniversalProvenance,
 };
 
 /// Place label metadata stored directly in [`ConcirNetSchema`].
@@ -252,6 +253,185 @@ unipn::define_net_schema! {
     }
 }
 
+unipn::define_net_schema! {
+    /// Pure dense-time projection schema for running UniPN's
+    /// `state_class_graph` directly over ConcIR nets without converting
+    /// through `UniversalModel`.
+    pub struct ConcirTimedSchema {
+        Token = usize,
+        PlaceLabel = ConcirPlaceMeta,
+        Capacity = BoundedCapacity,
+        TransitionLabel = ConcirTransitionMeta,
+        Timing = Option<Interval<u64>>,
+    }
+}
+
+/// Lift a [`CoreExpr`] value expression into UniPN's [`Expr`] AST.
+///
+/// Returns `None` for any construct without an exact UniPN equivalent (checked
+/// or saturating arithmetic, conditionals, struct literals, builtins, or `i64`
+/// overflow).
+pub fn lift_core_expr(expr: &CoreExpr, vars: &[PnVarDecl]) -> Option<Expr> {
+    match expr {
+        CoreExpr::Lit(Literal::Bool(b)) => Some(Expr::Lit(Val::bool(*b))),
+        CoreExpr::Lit(Literal::Int(n)) => i64::try_from(*n).ok().map(Expr::const_int),
+        CoreExpr::Lit(Literal::Str(s)) => Some(Expr::Lit(Val::string(s.clone()))),
+        CoreExpr::Ident(name) => {
+            if !vars.iter().any(|v| v.name == *name)
+                && vars.iter().any(|v| type_contains_variant(&v.ty, name))
+            {
+                Some(Expr::Lit(Val::enum_val(name.clone())))
+            } else {
+                Some(Expr::var(name.clone()))
+            }
+        }
+        CoreExpr::Field { .. } => {
+            let full = flatten_field_chain(expr)?;
+            vars.iter().any(|v| v.name == full).then(|| Expr::var(full))
+        }
+        CoreExpr::Path(segs) => {
+            if segs.len() == 2 {
+                let joined = segs.join("::");
+                if vars.iter().any(|v| v.name == joined) {
+                    return Some(Expr::var(joined));
+                }
+                let dotted = format!("{}.{}", segs[0], segs[1]);
+                if vars.iter().any(|v| v.name == dotted) {
+                    return Some(Expr::var(dotted));
+                }
+                if vars.iter().any(|v| v.name == segs[1]) {
+                    return Some(Expr::var(segs[1].clone()));
+                }
+                if vars.iter().any(|v| type_contains_variant(&v.ty, &segs[1])) {
+                    return Some(Expr::Lit(Val::enum_val(segs[1].clone())));
+                }
+                None
+            } else if !segs.is_empty() {
+                let joined = segs.join("::");
+                vars.iter()
+                    .any(|v| v.name == joined)
+                    .then(|| Expr::var(joined))
+            } else {
+                None
+            }
+        }
+        CoreExpr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => {
+            if let CoreExpr::Lit(Literal::Int(n)) = operand.as_ref() {
+                n.checked_neg()
+                    .and_then(|v| i64::try_from(v).ok())
+                    .map(Expr::const_int)
+            } else {
+                Some(Expr::BinOp {
+                    op: Op::Sub,
+                    lhs: Box::new(Expr::const_int(0)),
+                    rhs: Box::new(lift_core_expr(operand, vars)?),
+                })
+            }
+        }
+        CoreExpr::Binary { op, lhs, rhs } => {
+            let uop = match op {
+                BinaryOp::Add => Op::Add,
+                BinaryOp::Sub => Op::Sub,
+                BinaryOp::Mul => Op::Mul,
+                BinaryOp::Div => Op::Div,
+                BinaryOp::Mod => Op::Mod,
+                _ => return None,
+            };
+            Some(Expr::BinOp {
+                op: uop,
+                lhs: Box::new(lift_core_expr(lhs, vars)?),
+                rhs: Box::new(lift_core_expr(rhs, vars)?),
+            })
+        }
+        CoreExpr::Unary {
+            op: UnaryOp::Not, ..
+        }
+        | CoreExpr::StructLit { .. }
+        | CoreExpr::If { .. }
+        | CoreExpr::Builtin { .. } => None,
+    }
+}
+
+/// Lift a boolean [`CoreExpr`] guard into UniPN's three-valued [`BoolExpr`] AST.
+///
+/// Returns `None` for any unsupported construct so callers never silently drop
+/// guard semantics.
+pub fn lift_core_bool_expr(expr: &CoreExpr, vars: &[PnVarDecl]) -> Option<BoolExpr> {
+    match expr {
+        CoreExpr::Lit(Literal::Bool(true)) => Some(BoolExpr::True),
+        CoreExpr::Lit(Literal::Bool(false)) => Some(BoolExpr::Not(Box::new(BoolExpr::True))),
+        CoreExpr::Ident(name) => Some(BoolExpr::Cmp {
+            op: CmpOp::Eq,
+            lhs: Box::new(Expr::var(name.clone())),
+            rhs: Box::new(Expr::Lit(Val::bool(true))),
+        }),
+        CoreExpr::Field { .. } => {
+            let full = flatten_field_chain(expr)?;
+            vars.iter().any(|v| v.name == full).then(|| BoolExpr::Cmp {
+                op: CmpOp::Eq,
+                lhs: Box::new(Expr::var(full)),
+                rhs: Box::new(Expr::Lit(Val::bool(true))),
+            })
+        }
+        CoreExpr::Unary {
+            op: UnaryOp::Not,
+            operand,
+        } => Some(BoolExpr::Not(Box::new(lift_core_bool_expr(operand, vars)?))),
+        CoreExpr::Binary {
+            op: BinaryOp::And,
+            lhs,
+            rhs,
+        } => Some(BoolExpr::And(
+            Box::new(lift_core_bool_expr(lhs, vars)?),
+            Box::new(lift_core_bool_expr(rhs, vars)?),
+        )),
+        CoreExpr::Binary {
+            op: BinaryOp::Or,
+            lhs,
+            rhs,
+        } => Some(BoolExpr::Or(
+            Box::new(lift_core_bool_expr(lhs, vars)?),
+            Box::new(lift_core_bool_expr(rhs, vars)?),
+        )),
+        CoreExpr::Binary { op, lhs, rhs } => {
+            let cmp = match op {
+                BinaryOp::Eq => CmpOp::Eq,
+                BinaryOp::Ne => CmpOp::Ne,
+                BinaryOp::Lt => CmpOp::Lt,
+                BinaryOp::Le => CmpOp::Le,
+                BinaryOp::Gt => CmpOp::Gt,
+                BinaryOp::Ge => CmpOp::Ge,
+                _ => return None,
+            };
+            Some(BoolExpr::Cmp {
+                op: cmp,
+                lhs: Box::new(lift_core_expr(lhs, vars)?),
+                rhs: Box::new(lift_core_expr(rhs, vars)?),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Lift a simultaneous slice of [`PnUpdate`]s into UniPN's [`VarUpdate`] map
+/// (all-or-nothing: returns `None` if `updates` is empty or any RHS fails to lift).
+pub fn lift_core_updates(updates: &[PnUpdate], vars: &[PnVarDecl]) -> Option<VarUpdate> {
+    if updates.is_empty() {
+        return None;
+    }
+    let mut map = VarUpdate::new();
+    for upd in updates {
+        if map.contains_key(&upd.target) {
+            return None;
+        }
+        map.insert(upd.target.clone(), lift_core_expr(&upd.expr, vars)?);
+    }
+    Some(map)
+}
+
 /// Strongly-typed in-memory Petri net over [`ConcirNetSchema`].
 #[derive(Debug, Clone)]
 pub struct ConcirNet {
@@ -455,6 +635,58 @@ impl ConcirNet {
         state
     }
 
+    /// Project this [`ConcirNet`] directly onto [`ConcirTimedSchema`] (no
+    /// `UniversalModel` conversion) with explicit `OverApprox` degradations
+    /// whenever data, guards, updates, or colors are erased.
+    pub fn to_timed_schema(&self) -> (Net<ConcirTimedSchema>, DegradationReport) {
+        let places = self
+            .net
+            .places
+            .iter()
+            .map(|p| Place::from_parts(p.id, p.name.clone(), p.label.clone(), p.capacity, ()))
+            .collect();
+        let transitions = self
+            .net
+            .transitions
+            .iter()
+            .map(|t| {
+                Transition::from_parts(t.id, t.name.clone(), t.label.clone(), (), t.timing, (), (), ())
+            })
+            .collect();
+        let arcs = self
+            .net
+            .arcs()
+            .iter()
+            .map(|a| unipn::Arc::from_parts(a.place, a.transition, a.direction, a.weight, (), (), ()))
+            .collect();
+        let mut degradations = self.envelope.degradations.clone();
+        merge_unipn_degradations(&mut degradations, &self.build_degradations, Location::Unknown);
+        if self.profiles.contains(&Profile::Data)
+            || !self.vars.is_empty()
+            || self
+                .net
+                .transitions
+                .iter()
+                .any(|t| t.guard.expr.is_some() || !t.update.updates.is_empty())
+        {
+            degradations.push(
+                "to_timed_schema",
+                ApproximationKind::OverApprox,
+                "data variables, guards, or updates erased when projecting to pure timed schema",
+                Location::Unknown,
+            );
+        }
+        if self.profiles.contains(&Profile::Color) {
+            degradations.push(
+                "to_timed_schema",
+                ApproximationKind::OverApprox,
+                "color sorts erased when projecting to pure timed schema",
+                Location::Unknown,
+            );
+        }
+        (Net::from_parts(places, transitions, arcs), degradations)
+    }
+
     /// Lift this [`ConcirNet`] into a [`UniversalModel`] using UniPN's
     /// [`LiftToUniversal`] contract.
     pub fn to_universal_model(&self) -> UniversalModel {
@@ -527,13 +759,36 @@ impl LiftToUniversal<ConcirNetSchema> for ConcirLifter<'_> {
         transition.timing.map(TimingSpec::interval)
     }
 
+    fn transition_guard(&self, transition: &Transition<ConcirNetSchema>) -> Option<BoolExpr> {
+        transition
+            .guard
+            .expr
+            .as_ref()
+            .and_then(|e| lift_core_bool_expr(e, &self.0.vars))
+    }
+
+    fn transition_update(&self, transition: &Transition<ConcirNetSchema>) -> Option<VarUpdate> {
+        lift_core_updates(&transition.update.updates, &self.0.vars)
+    }
+
     fn transition_ext(
         &self,
         transition: &Transition<ConcirNetSchema>,
     ) -> UniversalTransitionExt<()> {
+        let mut reads_vars = Vec::new();
+        for r in transition
+            .guard
+            .reads
+            .iter()
+            .chain(transition.update.reads.iter())
+        {
+            if !reads_vars.contains(r) {
+                reads_vars.push(r.clone());
+            }
+        }
         let mut ext = UniversalTransitionExt {
             guard_expr: transition.guard.expr.as_ref().map(ToString::to_string),
-            reads_vars: transition.guard.reads.clone(),
+            reads_vars,
             writes_vars: transition.update.writes.clone(),
             metadata: BTreeMap::new(),
             custom: (),

@@ -68,16 +68,17 @@ pub use model::{
     PnTransition, PnUpdate, PnVarDecl, Profile, RwFootprint, UNIPN_IR_SCHEMA,
 };
 pub use operators::{
-    analyze_structural_invariants, analyze_timed_state_classes, concir_allowed_terminal_places,
-    concir_deadlock_query, resolve_backend_witness, run_pn_backend, PSemiflowReport,
-    ResolvedBackendReport, ResolvedWitnessStep, StructuralInvariantReport, TSemiflowReport,
-    TimedAnalysisReport,
+    analyze_structural_invariants, analyze_timed_higher_order, analyze_timed_state_classes,
+    concir_allowed_terminal_places, concir_deadlock_query, resolve_backend_witness,
+    run_pn_backend, PSemiflowReport, ResolvedBackendReport, ResolvedWitnessStep,
+    StructuralInvariantReport, TSemiflowReport, TimedAnalysisReport,
 };
 pub use refine::{check_pn_refinement, RefinementConfig, RefinementReport, RefinementViolation};
 pub use schema::{
     concir_preserved_set, concir_visible_for_vars, concir_visible_transitions,
-    explore_pn_with_por, reduce_concir_net, ConcirBuiltinIndependence, ConcirGuard, ConcirNet,
-    ConcirNetSchema, ConcirPlaceMeta, ConcirStepEvent, ConcirTransitionMeta,
+    explore_pn_with_por, lift_core_bool_expr, lift_core_expr, lift_core_updates,
+    reduce_concir_net, ConcirBuiltinIndependence, ConcirGuard, ConcirNet, ConcirNetSchema,
+    ConcirPlaceMeta, ConcirStepEvent, ConcirTimedSchema, ConcirTransitionMeta,
     ConcirTransitionSystem, ConcirUpdate,
 };
 pub use universal::{
