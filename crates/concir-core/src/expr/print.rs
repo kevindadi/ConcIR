@@ -30,6 +30,7 @@ fn prec(expr: &CoreExpr) -> u8 {
         CoreExpr::Binary { .. } => 8,
         CoreExpr::Unary { .. } => 6,
         CoreExpr::Field { .. } => 7,
+        CoreExpr::Lit(Literal::Int(n)) if *n < 0 => 6,
         CoreExpr::Lit(_)
         | CoreExpr::Ident(_)
         | CoreExpr::Path(_)
@@ -98,7 +99,13 @@ fn fmt_expr(expr: &CoreExpr, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             cond,
             then_br,
             else_br,
-        } => write!(f, "if {cond} {{ {then_br} }} else {{ {else_br} }}"),
+        } => {
+            if contains_struct_lit(cond) {
+                write!(f, "if ({cond}) {{ {then_br} }} else {{ {else_br} }}")
+            } else {
+                write!(f, "if {cond} {{ {then_br} }} else {{ {else_br} }}")
+            }
+        }
         CoreExpr::Builtin { func, args } => {
             write!(f, "{}(", func.name())?;
             for (i, arg) in args.iter().enumerate() {
@@ -109,5 +116,27 @@ fn fmt_expr(expr: &CoreExpr, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             }
             write!(f, ")")
         }
+    }
+}
+
+fn contains_struct_lit(expr: &CoreExpr) -> bool {
+    match expr {
+        CoreExpr::StructLit { .. } => true,
+        CoreExpr::Lit(_) | CoreExpr::Ident(_) | CoreExpr::Path(_) => false,
+        CoreExpr::Field { base, .. } => contains_struct_lit(base),
+        CoreExpr::Unary { operand, .. } => contains_struct_lit(operand),
+        CoreExpr::Binary { lhs, rhs, .. } => {
+            contains_struct_lit(lhs) || contains_struct_lit(rhs)
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            contains_struct_lit(cond)
+                || contains_struct_lit(then_br)
+                || contains_struct_lit(else_br)
+        }
+        CoreExpr::Builtin { args, .. } => args.iter().any(contains_struct_lit),
     }
 }

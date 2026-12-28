@@ -397,7 +397,28 @@ mod tests {
         let checked = parse_expr("checked_add(x, 1)").expect("parse");
         assert_eq!(eval_expr(&checked, &env), Ok(Value::Int(5)));
 
+        let checked_ovf = parse_expr("checked_add(9223372036854775807, 1)").expect("parse");
+        assert!(matches!(
+            eval_expr(&checked_ovf, &env),
+            Err(EvalError::Overflow(_))
+        ));
+        let checked_unf = parse_expr("checked_sub(-9223372036854775808, 1)").expect("parse");
+        assert!(matches!(
+            eval_expr(&checked_unf, &env),
+            Err(EvalError::Overflow(_))
+        ));
+
         let sat = parse_expr("saturating_sub(0, 5)").expect("parse");
-        assert_eq!(eval_expr(&sat, &env), Ok(Value::Int(0)));
+        assert_eq!(eval_expr(&sat, &env), Ok(Value::Int(-5)));
+        let sat_min = parse_expr("saturating_sub(-9223372036854775808, 1)").expect("parse");
+        assert_eq!(
+            eval_expr(&sat_min, &env),
+            Ok(Value::Int(i128::from(i64::MIN)))
+        );
+        let sat_max = parse_expr("saturating_add(9223372036854775807, 1)").expect("parse");
+        assert_eq!(
+            eval_expr(&sat_max, &env),
+            Ok(Value::Int(i128::from(i64::MAX)))
+        );
     }
 }

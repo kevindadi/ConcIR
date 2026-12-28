@@ -208,6 +208,38 @@ impl<'a> ExprParser<'a> {
             });
         }
         if self.eat_str("-") {
+            self.skip_ws();
+            if matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                let save = self.pos;
+                let digits_start = self.pos;
+                while matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '_') {
+                    self.bump();
+                }
+                let cleaned: String = self.src[digits_start..self.pos]
+                    .chars()
+                    .filter(|c| *c != '_')
+                    .collect();
+                if cleaned == "170141183460469231731687303715884105728" {
+                    let mut expr = CoreExpr::Lit(Literal::Int(i128::MIN));
+                    loop {
+                        self.skip_ws();
+                        if self.src[self.pos..].starts_with('.')
+                            && !self.src[self.pos..].starts_with("..")
+                        {
+                            self.bump();
+                            let field = self.parse_ident()?;
+                            expr = CoreExpr::Field {
+                                base: Box::new(expr),
+                                field,
+                            };
+                        } else {
+                            break;
+                        }
+                    }
+                    return Ok(expr);
+                }
+                self.pos = save;
+            }
             let operand = self.parse_unary()?;
             return Ok(CoreExpr::Unary {
                 op: UnaryOp::Neg,
@@ -412,10 +444,42 @@ impl<'a> ExprParser<'a> {
                         .ok_or_else(|| "unterminated escape sequence in string".to_string())?;
                     match esc {
                         '"' => out.push('"'),
+                        '\'' => out.push('\''),
                         '\\' => out.push('\\'),
                         'n' => out.push('\n'),
                         'r' => out.push('\r'),
                         't' => out.push('\t'),
+                        '0' => out.push('\0'),
+                        'u' => {
+                            if self.bump() != Some('{') {
+                                return Err("expected '{' after '\\u'".to_string());
+                            }
+                            let mut hex = String::new();
+                            loop {
+                                match self.bump() {
+                                    Some('}') => break,
+                                    Some(h) if h.is_ascii_hexdigit() && hex.len() < 6 => {
+                                        hex.push(h);
+                                    }
+                                    Some(h) => {
+                                        return Err(format!(
+                                            "invalid char '{h}' in \\u{{...}} escape"
+                                        ));
+                                    }
+                                    None => {
+                                        return Err("unterminated \\u{...} escape".to_string());
+                                    }
+                                }
+                            }
+                            if hex.is_empty() {
+                                return Err("empty \\u{} escape".to_string());
+                            }
+                            let code = u32::from_str_radix(&hex, 16)
+                                .map_err(|e| format!("invalid \\u{{{hex}}}: {e}"))?;
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| format!("invalid Unicode scalar \\u{{{hex}}}"))?;
+                            out.push(ch);
+                        }
                         other => return Err(format!("unsupported escape '\\{other}'")),
                     }
                 }

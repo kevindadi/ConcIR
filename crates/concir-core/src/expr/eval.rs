@@ -186,8 +186,8 @@ fn eval_binary(
     let lv = eval_expr(lhs, env)?;
     let rv = eval_expr(rhs, env)?;
     match op {
-        BinaryOp::Eq => Ok(Value::Bool(lv == rv)),
-        BinaryOp::Ne => Ok(Value::Bool(lv != rv)),
+        BinaryOp::Eq => Ok(Value::Bool(eval_eq(&lv, &rv)?)),
+        BinaryOp::Ne => Ok(Value::Bool(!eval_eq(&lv, &rv)?)),
         BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
             let (l, r) = as_ints(&lv, &rv, op)?;
             let res = match op {
@@ -237,24 +237,35 @@ fn eval_binary(
         }
         BinaryOp::CheckedAdd => {
             let (l, r) = as_ints(&lv, &rv, op)?;
-            l.checked_add(r)
-                .map(Value::Int)
+            let (Ok(li), Ok(ri)) = (i64::try_from(l), i64::try_from(r)) else {
+                return Err(EvalError::Overflow("checked_add overflow".to_string()));
+            };
+            li.checked_add(ri)
+                .map(|v| Value::Int(i128::from(v)))
                 .ok_or_else(|| EvalError::Overflow("checked_add overflow".to_string()))
         }
         BinaryOp::CheckedSub => {
             let (l, r) = as_ints(&lv, &rv, op)?;
-            l.checked_sub(r)
-                .map(Value::Int)
+            let (Ok(li), Ok(ri)) = (i64::try_from(l), i64::try_from(r)) else {
+                return Err(EvalError::Overflow("checked_sub overflow".to_string()));
+            };
+            li.checked_sub(ri)
+                .map(|v| Value::Int(i128::from(v)))
                 .ok_or_else(|| EvalError::Overflow("checked_sub overflow".to_string()))
         }
         BinaryOp::SaturatingAdd => {
             let (l, r) = as_ints(&lv, &rv, op)?;
-            Ok(Value::Int(l.saturating_add(r)))
+            let clamped = l
+                .saturating_add(r)
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+            Ok(Value::Int(clamped))
         }
         BinaryOp::SaturatingSub => {
             let (l, r) = as_ints(&lv, &rv, op)?;
-            let sub = l.saturating_sub(r);
-            Ok(Value::Int(if l >= 0 && r >= 0 { sub.max(0) } else { sub }))
+            let clamped = l
+                .saturating_sub(r)
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+            Ok(Value::Int(clamped))
         }
         BinaryOp::And | BinaryOp::Or => unreachable!(),
     }
@@ -266,8 +277,13 @@ fn eval_builtin(func: BuiltinFn, args: &[CoreExpr], env: &dyn ValueEnv) -> Resul
         .ok_or_else(|| EvalError::Unsupported(format!("missing argument for '{}'", func.name())))?;
     match func {
         BuiltinFn::Pre => {
-            let key = arg.as_dotted_or_path_name().unwrap_or_else(|| arg.to_string());
-            env.get_pre(&key).ok_or(EvalError::UnknownIdentifier(key))
+            if let Some(key) = arg.as_dotted_or_path_name()
+                && let Some(v) = env.get_pre(&key)
+            {
+                return Ok(v);
+            }
+            let pre_env = PreValueEnv(env);
+            eval_expr_in_pre(arg, &pre_env)
         }
         BuiltinFn::Done => {
             let name = arg
@@ -306,6 +322,268 @@ fn eval_builtin(func: BuiltinFn, args: &[CoreExpr], env: &dyn ValueEnv) -> Resul
                 ))),
             }
         }
+    }
+}
+
+fn eval_eq(lv: &Value, rv: &Value) -> Result<bool, EvalError> {
+    match (lv, rv) {
+        (Value::Opaque, _) | (_, Value::Opaque) => {
+            Err(EvalError::Unsupported("cannot compare opaque values".to_string()))
+        }
+        (Value::Unit, Value::Unit) => Ok(true),
+        (Value::Bool(a), Value::Bool(b)) => Ok(a == b),
+        (Value::Int(a), Value::Int(b)) => Ok(a == b),
+        (Value::Str(a), Value::Str(b)) => Ok(a == b),
+        (Value::Enum(a), Value::Enum(b)) => Ok(a == b),
+        (Value::Struct(a), Value::Struct(b)) => {
+            if a.len() != b.len() || !a.keys().all(|k| b.contains_key(k)) {
+                return Err(EvalError::TypeMismatch(format!(
+                    "struct field mismatch in equality: {:?} vs {:?}",
+                    a.keys().collect::<Vec<_>>(),
+                    b.keys().collect::<Vec<_>>()
+                )));
+            }
+            let mut all_eq = true;
+            for (k, av) in a {
+                let bv = &b[k];
+                if !eval_eq(av, bv)? {
+                    all_eq = false;
+                }
+            }
+            Ok(all_eq)
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            if a.len() != b.len() {
+                return Err(EvalError::TypeMismatch(format!(
+                    "array length mismatch in equality: {} vs {}",
+                    a.len(),
+                    b.len()
+                )));
+            }
+            let mut all_eq = true;
+            for (av, bv) in a.iter().zip(b.iter()) {
+                if !eval_eq(av, bv)? {
+                    all_eq = false;
+                }
+            }
+            Ok(all_eq)
+        }
+        _ => Err(EvalError::TypeMismatch(format!(
+            "cannot compare mismatched value types: {lv:?} vs {rv:?}"
+        ))),
+    }
+}
+
+struct PreValueEnv<'a>(&'a dyn ValueEnv);
+
+impl ValueEnv for PreValueEnv<'_> {
+    fn get_var(&self, name: &str) -> Option<Value> {
+        self.0.get_pre(name)
+    }
+
+    fn get_path(&self, path: &[String]) -> Option<Value> {
+        self.0.get_pre(&path.join("::"))
+    }
+
+    fn get_pre(&self, name: &str) -> Option<Value> {
+        self.0.get_pre(name)
+    }
+
+    fn get_enum_variant(&self, name: &str) -> Option<String> {
+        self.0.get_enum_variant(name)
+    }
+}
+
+fn eval_expr_in_pre(expr: &CoreExpr, env: &PreValueEnv<'_>) -> Result<Value, EvalError> {
+    if let Some(key) = expr.as_dotted_or_path_name()
+        && let Some(v) = env.0.get_pre(&key)
+    {
+        return Ok(v);
+    }
+    match expr {
+        CoreExpr::Field { base, field } => {
+            let base_val = eval_expr_in_pre(base, env)?;
+            match base_val {
+                Value::Struct(fields) => fields
+                    .get(field)
+                    .cloned()
+                    .ok_or_else(|| EvalError::MissingField(field.clone())),
+                Value::Opaque => Ok(Value::Opaque),
+                other => Err(EvalError::TypeMismatch(format!(
+                    "expected struct for '.{field}', got {other:?}"
+                ))),
+            }
+        }
+        CoreExpr::Unary { op, operand } => match op {
+            UnaryOp::Neg => match eval_expr_in_pre(operand, env)? {
+                Value::Int(n) => n
+                    .checked_neg()
+                    .map(Value::Int)
+                    .ok_or_else(|| EvalError::Overflow("negation overflow".to_string())),
+                other => Err(EvalError::TypeMismatch(format!("expected Int, got {other:?}"))),
+            },
+            UnaryOp::Not => match eval_expr_in_pre(operand, env)? {
+                Value::Bool(b) => Ok(Value::Bool(!b)),
+                other => Err(EvalError::TypeMismatch(format!(
+                    "expected Bool, got {other:?}"
+                ))),
+            },
+        },
+        CoreExpr::Binary { op, lhs, rhs } => {
+            if *op == BinaryOp::And {
+                return match eval_expr_in_pre(lhs, env)? {
+                    Value::Bool(false) => Ok(Value::Bool(false)),
+                    Value::Bool(true) => match eval_expr_in_pre(rhs, env)? {
+                        Value::Bool(b) => Ok(Value::Bool(b)),
+                        other => Err(EvalError::TypeMismatch(format!(
+                            "expected Bool rhs for '&&', got {other:?}"
+                        ))),
+                    },
+                    other => Err(EvalError::TypeMismatch(format!(
+                        "expected Bool lhs for '&&', got {other:?}"
+                    ))),
+                };
+            }
+            if *op == BinaryOp::Or {
+                return match eval_expr_in_pre(lhs, env)? {
+                    Value::Bool(true) => Ok(Value::Bool(true)),
+                    Value::Bool(false) => match eval_expr_in_pre(rhs, env)? {
+                        Value::Bool(b) => Ok(Value::Bool(b)),
+                        other => Err(EvalError::TypeMismatch(format!(
+                            "expected Bool rhs for '||', got {other:?}"
+                        ))),
+                    },
+                    other => Err(EvalError::TypeMismatch(format!(
+                        "expected Bool lhs for '||', got {other:?}"
+                    ))),
+                };
+            }
+            let lv = eval_expr_in_pre(lhs, env)?;
+            let rv = eval_expr_in_pre(rhs, env)?;
+            eval_binary_values(*op, lv, rv)
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => match eval_expr_in_pre(cond, env)? {
+            Value::Bool(true) => eval_expr_in_pre(then_br, env),
+            Value::Bool(false) => eval_expr_in_pre(else_br, env),
+            other => Err(EvalError::TypeMismatch(format!(
+                "expected Bool condition, got {other:?}"
+            ))),
+        },
+        CoreExpr::StructLit { fields } => {
+            let mut map = BTreeMap::new();
+            for (k, v) in fields {
+                map.insert(k.clone(), eval_expr_in_pre(v, env)?);
+            }
+            Ok(Value::Struct(map))
+        }
+        CoreExpr::Builtin { func, args } => match func {
+            BuiltinFn::Pre => eval_builtin(*func, args, env),
+            BuiltinFn::Len => {
+                let arg = args
+                    .first()
+                    .ok_or_else(|| EvalError::Unsupported("missing argument for 'len'".into()))?;
+                match eval_expr_in_pre(arg, env)? {
+                    Value::Array(items) => Ok(Value::Int(items.len() as i128)),
+                    other => Err(EvalError::TypeMismatch(format!(
+                        "expected array for pre(len(...)), got {other:?}"
+                    ))),
+                }
+            }
+            BuiltinFn::Done | BuiltinFn::Held | BuiltinFn::Emitted => Err(EvalError::Unsupported(
+                format!("'{}' is not available inside pre(...)", func.name()),
+            )),
+        },
+        other => eval_expr(other, env),
+    }
+}
+
+fn eval_binary_values(op: BinaryOp, lv: Value, rv: Value) -> Result<Value, EvalError> {
+    match op {
+        BinaryOp::Eq => Ok(Value::Bool(eval_eq(&lv, &rv)?)),
+        BinaryOp::Ne => Ok(Value::Bool(!eval_eq(&lv, &rv)?)),
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            let (l, r) = as_ints(&lv, &rv, op)?;
+            Ok(Value::Bool(match op {
+                BinaryOp::Lt => l < r,
+                BinaryOp::Le => l <= r,
+                BinaryOp::Gt => l > r,
+                BinaryOp::Ge => l >= r,
+                _ => unreachable!(),
+            }))
+        }
+        BinaryOp::Add => {
+            let (l, r) = as_ints(&lv, &rv, op)?;
+            l.checked_add(r)
+                .map(Value::Int)
+                .ok_or_else(|| EvalError::Overflow("add overflow".to_string()))
+        }
+        BinaryOp::Sub => {
+            let (l, r) = as_ints(&lv, &rv, op)?;
+            l.checked_sub(r)
+                .map(Value::Int)
+                .ok_or_else(|| EvalError::Overflow("sub overflow".to_string()))
+        }
+        BinaryOp::Mul => {
+            let (l, r) = as_ints(&lv, &rv, op)?;
+            l.checked_mul(r)
+                .map(Value::Int)
+                .ok_or_else(|| EvalError::Overflow("mul overflow".to_string()))
+        }
+        BinaryOp::Div => {
+            let (l, r) = as_ints(&lv, &rv, op)?;
+            if r == 0 {
+                return Err(EvalError::DivisionByZero);
+            }
+            l.checked_div(r)
+                .map(Value::Int)
+                .ok_or_else(|| EvalError::Overflow("div overflow".to_string()))
+        }
+        BinaryOp::Mod => {
+            let (l, r) = as_ints(&lv, &rv, op)?;
+            if r == 0 {
+                return Err(EvalError::DivisionByZero);
+            }
+            l.checked_rem(r)
+                .map(Value::Int)
+                .ok_or_else(|| EvalError::Overflow("mod overflow".to_string()))
+        }
+        BinaryOp::CheckedAdd => {
+            let (l, r) = as_ints(&lv, &rv, op)?;
+            let (Ok(li), Ok(ri)) = (i64::try_from(l), i64::try_from(r)) else {
+                return Err(EvalError::Overflow("checked_add overflow".to_string()));
+            };
+            li.checked_add(ri)
+                .map(|v| Value::Int(i128::from(v)))
+                .ok_or_else(|| EvalError::Overflow("checked_add overflow".to_string()))
+        }
+        BinaryOp::CheckedSub => {
+            let (l, r) = as_ints(&lv, &rv, op)?;
+            let (Ok(li), Ok(ri)) = (i64::try_from(l), i64::try_from(r)) else {
+                return Err(EvalError::Overflow("checked_sub overflow".to_string()));
+            };
+            li.checked_sub(ri)
+                .map(|v| Value::Int(i128::from(v)))
+                .ok_or_else(|| EvalError::Overflow("checked_sub overflow".to_string()))
+        }
+        BinaryOp::SaturatingAdd => {
+            let (l, r) = as_ints(&lv, &rv, op)?;
+            let clamped = l
+                .saturating_add(r)
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+            Ok(Value::Int(clamped))
+        }
+        BinaryOp::SaturatingSub => {
+            let (l, r) = as_ints(&lv, &rv, op)?;
+            let clamped = l
+                .saturating_sub(r)
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+            Ok(Value::Int(clamped))
+        }
+        BinaryOp::And | BinaryOp::Or => unreachable!(),
     }
 }
 
