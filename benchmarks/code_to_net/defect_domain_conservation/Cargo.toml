@@ -1,4 +1,4 @@
 [package]
-name = "defect_unwind_conservation"
+name = "defect_domain_conservation"
 version = "0.1.0"
 edition = "2024"

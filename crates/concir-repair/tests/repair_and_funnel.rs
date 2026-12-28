@@ -143,12 +143,12 @@ fn four_gate_funnel_blocks_cheating_weakening_vacuity_frozen_and_oscillation() {
     let smt_adv = advise_from_smt_failure(
         &buggy,
         "balance_conservation",
-        ExitKind::UnwindExit,
+        ExitKind::DropExit,
         "pre(a)=5, pre(b)=5 -> post(a)=4, post(b)=5",
         Location::req("R1"),
     );
     let md = smt_adv.to_prompt_markdown();
-    assert!(md.contains("checked_add"));
+    assert!(md.contains("Restore the domain invariant"));
     assert!(md.contains("Must-Preserve Requirements"));
     assert!(md.contains("Frozen Scope"));
     assert!(md.contains("@req(\"R1\")"));

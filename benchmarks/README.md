@@ -31,7 +31,7 @@ Reproducible, two-track correspondence benchmark suite evaluating both ends of t
      - `defect_o3_unguarded_cell` (`benchmarks/code_to_net/defect_o3_unguarded_cell/`)
      - `defect_lock_across_await` (`benchmarks/code_to_net/defect_lock_across_await/`)
      - `defect_toctou_split` (`benchmarks/code_to_net/defect_toctou_split/`)
-     - `defect_unwind_conservation` (`benchmarks/code_to_net/defect_unwind_conservation/`)
+     - `defect_domain_conservation` (`benchmarks/code_to_net/defect_domain_conservation/`)
      - `defect_unsafe_boundary` (`benchmarks/code_to_net/defect_unsafe_boundary/`)
 
 ## Usage
