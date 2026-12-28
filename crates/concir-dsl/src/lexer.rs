@@ -384,10 +384,71 @@ impl<'a> Lexer<'a> {
                     };
                     match esc {
                         '"' => out.push('"'),
+                        '\'' => out.push('\''),
                         '\\' => out.push('\\'),
                         'n' => out.push('\n'),
                         'r' => out.push('\r'),
                         't' => out.push('\t'),
+                        '0' => out.push('\0'),
+                        'u' => {
+                            if self.bump() != Some('{') {
+                                let span = Span::new(
+                                    self.file,
+                                    start_line,
+                                    start_col,
+                                    self.line,
+                                    self.col,
+                                );
+                                return Err(Box::new(Diagnostic::error(
+                                    "P001",
+                                    "expected '{' after '\\u'",
+                                    Location::DslSpan(span),
+                                )));
+                            }
+                            let mut hex = String::new();
+                            loop {
+                                match self.bump() {
+                                    Some('}') => break,
+                                    Some(h) if h.is_ascii_hexdigit() && hex.len() < 6 => {
+                                        hex.push(h);
+                                    }
+                                    _ => {
+                                        let span = Span::new(
+                                            self.file,
+                                            start_line,
+                                            start_col,
+                                            self.line,
+                                            self.col,
+                                        );
+                                        return Err(Box::new(Diagnostic::error(
+                                            "P001",
+                                            "invalid \\u{...} escape sequence",
+                                            Location::DslSpan(span),
+                                        )));
+                                    }
+                                }
+                            }
+                            let code = (!hex.is_empty())
+                                .then(|| u32::from_str_radix(&hex, 16).ok())
+                                .flatten()
+                                .and_then(char::from_u32);
+                            if let Some(ch) = code {
+                                out.push(ch);
+                            } else {
+                                let span = Span::new(
+                                    self.file,
+                                    start_line,
+                                    start_col,
+                                    self.line,
+                                    self.col,
+                                );
+                                return Err(Box::new(Diagnostic::error(
+                                    "P001",
+                                    format!("invalid Unicode scalar '\\u{{{hex}}}'"),
+                                    Location::DslSpan(span),
+                                )));
+                            }
+                        }
                         other => {
                             let span =
                                 Span::new(self.file, start_line, start_col, self.line, self.col);

@@ -198,12 +198,15 @@ impl Parser {
                 loc: self.loc_with_req(req, span),
             });
         }
-        if self.eat_kw("return") {
-            let span = self.cur_span();
-            let has_value = !matches!(
-                self.cur().kind,
-                TokenKind::RBrace | TokenKind::Semi | TokenKind::Eof
-            ) && !self.is_stmt_start();
+        if self.check_kw("return") {
+            let span = self.bump().span;
+            let same_line = self.cur().span.line == span.end_line;
+            let has_value = same_line
+                && !matches!(
+                    self.cur().kind,
+                    TokenKind::RBrace | TokenKind::Semi | TokenKind::Eof
+                )
+                && (!self.is_stmt_start() || self.check_kw("if"));
             let value = if has_value {
                 Some(self.parse_expr(true)?)
             } else {
@@ -320,25 +323,38 @@ impl Parser {
             };
             return Ok(LetInit::Spawn { func, args });
         }
-        if matches!(self.cur().kind, TokenKind::Ident(_))
-            && matches!(self.peek(1).kind, TokenKind::LParen)
+        // Scan ahead past `Ident (:: Ident)*` to support qualified calls and atomic ops.
+        let path_end = if matches!(self.cur().kind, TokenKind::Ident(_)) {
+            let mut off = 1usize;
+            while matches!(self.peek(off).kind, TokenKind::ColonColon)
+                && matches!(self.peek(off + 1).kind, TokenKind::Ident(_))
+            {
+                off += 2;
+            }
+            Some(off)
+        } else {
+            None
+        };
+        if let Some(off) = path_end
+            && matches!(self.peek(off).kind, TokenKind::LParen)
         {
-            let name = match &self.cur().kind {
-                TokenKind::Ident(s) => s.clone(),
-                _ => unreachable!(),
-            };
-            let is_builtin = matches!(
-                name.as_str(),
-                "pre"
-                    | "done"
-                    | "held"
-                    | "emitted"
-                    | "len"
-                    | "checked_add"
-                    | "checked_sub"
-                    | "saturating_add"
-                    | "saturating_sub"
-            );
+            let is_builtin = off == 1
+                && matches!(
+                    &self.cur().kind,
+                    TokenKind::Ident(name)
+                        if matches!(
+                            name.as_str(),
+                            "pre"
+                                | "done"
+                                | "held"
+                                | "emitted"
+                                | "len"
+                                | "checked_add"
+                                | "checked_sub"
+                                | "saturating_add"
+                                | "saturating_sub"
+                        )
+                );
             if !is_builtin {
                 let (func, _) = self.parse_path()?;
                 self.expect(&TokenKind::LParen, "'('")?;
@@ -346,17 +362,21 @@ impl Parser {
                 return Ok(LetInit::Call { func, args });
             }
         }
-        if matches!(self.cur().kind, TokenKind::Ident(_))
-            && matches!(self.peek(1).kind, TokenKind::Dot)
-            && matches!(&self.peek(2).kind, TokenKind::Ident(m) if m == "load" || m == "cas")
-            && matches!(self.peek(3).kind, TokenKind::LParen)
+        if let Some(off) = path_end
+            && matches!(self.peek(off).kind, TokenKind::Dot)
+            && matches!(&self.peek(off + 1).kind, TokenKind::Ident(m) if m == "load" || m == "cas")
+            && matches!(self.peek(off + 2).kind, TokenKind::LParen)
         {
-            let (resource, _) = self.expect_ident("atomic resource")?;
+            let (segs, _) = self.parse_path()?;
+            let resource = segs.join("::");
             self.bump(); // '.'
             let (method, _) = self.expect_ident("atomic method")?;
             self.expect(&TokenKind::LParen, "'('")?;
             let mut args = self.parse_call_args()?;
             if method == "load" {
+                if args.len() > 1 {
+                    return Err(self.error_here("atomic.load expects 0 or 1 arguments"));
+                }
                 let ordering = if let Some(last) = args.pop() {
                     Some(parse_ordering_expr(&last)?)
                 } else {
@@ -426,7 +446,8 @@ impl Parser {
             None
         };
 
-        let emit = if self.eat_kw("emit") {
+        let emit = if self.check_kw("emit") && self.cur().span.line == end.end_line {
+            self.bump();
             let (ms, ms_span) = self.expect_ident("milestone name")?;
             end = ms_span;
             Some(ms)

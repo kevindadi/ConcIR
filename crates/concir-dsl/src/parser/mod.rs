@@ -212,7 +212,7 @@ impl Parser {
             let req = self.parse_req_tags()?;
             let is_pub = self.eat_kw("pub");
             if self.check_kw("use") {
-                unit.uses.push(self.parse_use()?);
+                unit.uses.push(self.parse_use(req)?);
             } else if self.check_kw("type") {
                 unit.types.push(self.parse_type_decl(is_pub, req)?);
             } else if self.check_kw("spec") {
@@ -222,7 +222,7 @@ impl Parser {
             } else if self.check_kw("verify") {
                 unit.verifies.push(self.parse_verify_block(req)?);
             } else if self.check_kw("mod") {
-                unit.modules.push(self.parse_module()?);
+                unit.modules.push(self.parse_module(req)?);
             } else {
                 return Err(Box::new(
                     self.error_here(format!(
@@ -237,7 +237,7 @@ impl Parser {
         Ok(unit)
     }
 
-    fn parse_use(&mut self) -> ParseResult<UseDecl> {
+    fn parse_use(&mut self, req: Location) -> ParseResult<UseDecl> {
         let start = self.expect_kw("use")?;
         let (first, mut span) = self.expect_ident("module path")?;
         let mut path = vec![first];
@@ -263,7 +263,7 @@ impl Parser {
         Ok(UseDecl {
             path,
             items,
-            loc: Location::DslSpan(start.merge(span)),
+            loc: self.loc_with_req(req, start.merge(span)),
         })
     }
 
@@ -368,24 +368,24 @@ impl Parser {
         Ok((Type::Named(segs.join("::")), span))
     }
 
-    fn parse_module(&mut self) -> ParseResult<ModuleDecl> {
+    fn parse_module(&mut self, req: Location) -> ParseResult<ModuleDecl> {
         let start = self.expect_kw("mod")?;
         let (name, _) = self.expect_ident("module name")?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut items = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_eof() {
-            let req = self.parse_req_tags()?;
+            let item_req = self.parse_req_tags()?;
             let is_pub = self.eat_kw("pub");
             if self.check_kw("use") {
-                items.push(ModuleItem::Use(self.parse_use()?));
+                items.push(ModuleItem::Use(self.parse_use(item_req)?));
             } else if self.check_kw("type") {
-                items.push(ModuleItem::Type(self.parse_type_decl(is_pub, req)?));
+                items.push(ModuleItem::Type(self.parse_type_decl(is_pub, item_req)?));
             } else if self.check_kw("spec") {
-                items.push(ModuleItem::Spec(self.parse_spec(req)?));
+                items.push(ModuleItem::Spec(self.parse_spec(item_req)?));
             } else if self.check_kw("design") {
-                items.push(ModuleItem::Design(self.parse_design(req)?));
+                items.push(ModuleItem::Design(self.parse_design(item_req)?));
             } else if self.check_kw("verify") {
-                items.push(ModuleItem::Verify(self.parse_verify_block(req)?));
+                items.push(ModuleItem::Verify(self.parse_verify_block(item_req)?));
             } else {
                 return Err(self.error_here("unexpected item inside `mod`"));
             }
@@ -395,7 +395,7 @@ impl Parser {
         Ok(ModuleDecl {
             name,
             items,
-            loc: Location::DslSpan(start.merge(end)),
+            loc: self.loc_with_req(req, start.merge(end)),
         })
     }
 

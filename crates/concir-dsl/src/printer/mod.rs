@@ -32,15 +32,23 @@ impl Printer {
     }
 
     fn req_prefix(&mut self, loc: &Location, level: usize) {
-        for id in loc.req_ids() {
+        for (id, desc) in loc.req_tags() {
             self.ind(level);
-            let _ = writeln!(self.out, "@req({id:?})");
+            if let Some(d) = desc {
+                let _ = writeln!(self.out, "@req({id:?}, {d:?})");
+            } else {
+                let _ = writeln!(self.out, "@req({id:?})");
+            }
         }
     }
 
     fn inline_req_prefix(&mut self, loc: &Location) {
-        for id in loc.req_ids() {
-            let _ = write!(self.out, "@req({id:?}) ");
+        for (id, desc) in loc.req_tags() {
+            if let Some(d) = desc {
+                let _ = write!(self.out, "@req({id:?}, {d:?}) ");
+            } else {
+                let _ = write!(self.out, "@req({id:?}) ");
+            }
         }
     }
 
@@ -79,6 +87,7 @@ impl Printer {
     }
 
     fn print_use(&mut self, u: &UseDecl, level: usize) {
+        self.req_prefix(&u.loc, level);
         self.ind(level);
         if u.items.is_empty() {
             let _ = writeln!(self.out, "use {}", u.path.join("::"));
@@ -95,6 +104,7 @@ impl Printer {
     }
 
     fn print_module(&mut self, m: &ModuleDecl, level: usize) {
+        self.req_prefix(&m.loc, level);
         self.ind(level);
         let _ = writeln!(self.out, "mod {} {{", m.name);
         for item in &m.items {
@@ -120,9 +130,22 @@ impl Printer {
             let _ = writeln!(self.out, "state {}: {} = {}", sv.name, sv.ty, sv.init);
         }
         if !s.milestones.is_empty() {
-            self.ind(level + 1);
-            let names: Vec<&str> = s.milestones.iter().map(|m| m.name.as_str()).collect();
-            let _ = writeln!(self.out, "milestone {}", names.join(", "));
+            let mut i = 0;
+            while i < s.milestones.len() {
+                let tags = s.milestones[i].loc.req_tags();
+                let mut j = i + 1;
+                while j < s.milestones.len() && s.milestones[j].loc.req_tags() == tags {
+                    j += 1;
+                }
+                self.req_prefix(&s.milestones[i].loc, level + 1);
+                self.ind(level + 1);
+                let names: Vec<&str> = s.milestones[i..j]
+                    .iter()
+                    .map(|m| m.name.as_str())
+                    .collect();
+                let _ = writeln!(self.out, "milestone {}", names.join(", "));
+                i = j;
+            }
         }
         for role in &s.roles {
             self.out.push('\n');
@@ -156,7 +179,7 @@ impl Printer {
         self.inline_req_prefix(&rule.loc);
         let _ = write!(self.out, "{} -> {}", rule.from, rule.to);
         if let Some(g) = &rule.guard {
-            let _ = write!(self.out, " when {g}");
+            let _ = write!(self.out, " when {}", stmt::fmt_header_expr(g));
         }
         self.out.push_str(" {\n");
         for st in &rule.body {

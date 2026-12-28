@@ -52,12 +52,12 @@ impl Printer {
                 self.req_prefix(loc, level);
                 self.ind(level);
                 if let Some(b) = body {
-                    let _ = writeln!(self.out, "wait {condvar} while {cond} {{");
+                    let _ = writeln!(self.out, "wait {condvar} while {} {{", fmt_header_expr(cond));
                     self.print_block_body(b, level + 1);
                     self.ind(level);
                     self.out.push_str("}\n");
                 } else {
-                    let _ = writeln!(self.out, "wait {condvar} while {cond}");
+                    let _ = writeln!(self.out, "wait {condvar} while {}", fmt_header_expr(cond));
                 }
             }
             Stmt::Notify { condvar, all, loc } => {
@@ -178,7 +178,7 @@ impl Printer {
             } => {
                 self.req_prefix(loc, level);
                 self.ind(level);
-                let _ = writeln!(self.out, "if {cond} {{");
+                let _ = writeln!(self.out, "if {} {{", fmt_header_expr(cond));
                 self.print_block_body(then_body, level + 1);
                 self.ind(level);
                 if let Some(eb) = else_body {
@@ -191,7 +191,7 @@ impl Printer {
             Stmt::While { cond, body, loc } => {
                 self.req_prefix(loc, level);
                 self.ind(level);
-                let _ = writeln!(self.out, "while {cond} {{");
+                let _ = writeln!(self.out, "while {} {{", fmt_header_expr(cond));
                 self.print_block_body(body, level + 1);
                 self.ind(level);
                 self.out.push_str("}\n");
@@ -203,7 +203,7 @@ impl Printer {
             } => {
                 self.req_prefix(loc, level);
                 self.ind(level);
-                let _ = writeln!(self.out, "match {scrutinee} {{");
+                let _ = writeln!(self.out, "match {} {{", fmt_header_expr(scrutinee));
                 for arm in arms {
                     self.ind(level + 1);
                     let pat = match &arm.pattern {
@@ -242,7 +242,11 @@ impl Printer {
                             body,
                             ..
                         } => {
-                            let _ = writeln!(self.out, "wait {condvar} while {cond} => {{");
+                            let _ = writeln!(
+                                self.out,
+                                "wait {condvar} while {} => {{",
+                                fmt_header_expr(cond)
+                            );
                             body
                         }
                         SelectArm::Acquire {
@@ -465,9 +469,40 @@ fn fmt_fairness(f: &FairnessSpec) -> String {
     }
 }
 
+pub(super) fn fmt_header_expr(expr: &concir_core::expr::CoreExpr) -> String {
+    if contains_struct_lit(expr) {
+        format!("({expr})")
+    } else {
+        expr.to_string()
+    }
+}
+
+fn contains_struct_lit(expr: &concir_core::expr::CoreExpr) -> bool {
+    use concir_core::expr::CoreExpr;
+    match expr {
+        CoreExpr::StructLit { .. } => true,
+        CoreExpr::Lit(_) | CoreExpr::Ident(_) | CoreExpr::Path(_) => false,
+        CoreExpr::Field { base, .. } => contains_struct_lit(base),
+        CoreExpr::Unary { operand, .. } => contains_struct_lit(operand),
+        CoreExpr::Binary { lhs, rhs, .. } => {
+            contains_struct_lit(lhs) || contains_struct_lit(rhs)
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            contains_struct_lit(cond)
+                || contains_struct_lit(then_br)
+                || contains_struct_lit(else_br)
+        }
+        CoreExpr::Builtin { args, .. } => args.iter().any(contains_struct_lit),
+    }
+}
+
 fn fmt_temporal(f: &TemporalFormula) -> String {
     match f {
-        TemporalFormula::Atom(e) => format!("{e}"),
+        TemporalFormula::Atom(e) => fmt_header_expr(e),
         TemporalFormula::Not(x) => format!("!({})", fmt_temporal(x)),
         TemporalFormula::And(xs) => xs
             .iter()

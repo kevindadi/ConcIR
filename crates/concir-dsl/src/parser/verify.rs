@@ -222,13 +222,13 @@ impl Parser {
     }
 
     fn parse_temporal(&mut self) -> ParseResult<TemporalFormula> {
-        self.parse_temporal_implies()
+        self.parse_temporal_implies(true)
     }
 
-    fn parse_temporal_implies(&mut self) -> ParseResult<TemporalFormula> {
-        let lhs = self.parse_temporal_or()?;
+    fn parse_temporal_implies(&mut self, allow_bare_until: bool) -> ParseResult<TemporalFormula> {
+        let lhs = self.parse_temporal_or(allow_bare_until)?;
         if self.eat(&TokenKind::Arrow) {
-            let rhs = self.parse_temporal_implies()?;
+            let rhs = self.parse_temporal_implies(allow_bare_until)?;
             return Ok(TemporalFormula::Implies {
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
@@ -237,10 +237,10 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_temporal_or(&mut self) -> ParseResult<TemporalFormula> {
-        let mut args = vec![self.parse_temporal_and()?];
+    fn parse_temporal_or(&mut self, allow_bare_until: bool) -> ParseResult<TemporalFormula> {
+        let mut args = vec![self.parse_temporal_and(allow_bare_until)?];
         while self.eat(&TokenKind::OrOr) {
-            args.push(self.parse_temporal_and()?);
+            args.push(self.parse_temporal_and(allow_bare_until)?);
         }
         if args.len() == 1 {
             Ok(args.pop().expect("len 1"))
@@ -249,10 +249,10 @@ impl Parser {
         }
     }
 
-    fn parse_temporal_and(&mut self) -> ParseResult<TemporalFormula> {
-        let mut args = vec![self.parse_temporal_until()?];
+    fn parse_temporal_and(&mut self, allow_bare_until: bool) -> ParseResult<TemporalFormula> {
+        let mut args = vec![self.parse_temporal_until(allow_bare_until)?];
         while self.eat(&TokenKind::AndAnd) {
-            args.push(self.parse_temporal_until()?);
+            args.push(self.parse_temporal_until(allow_bare_until)?);
         }
         if args.len() == 1 {
             Ok(args.pop().expect("len 1"))
@@ -261,15 +261,15 @@ impl Parser {
         }
     }
 
-    fn parse_temporal_until(&mut self) -> ParseResult<TemporalFormula> {
+    fn parse_temporal_until(&mut self, allow_bare_until: bool) -> ParseResult<TemporalFormula> {
         let lhs = self.parse_temporal_unary()?;
-        if self.eat_kw("U") {
+        if allow_bare_until && self.eat_kw("U") {
             let rhs = self.parse_temporal_unary()?;
             Ok(TemporalFormula::U {
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             })
-        } else if self.eat_kw("W") {
+        } else if allow_bare_until && self.eat_kw("W") {
             let rhs = self.parse_temporal_unary()?;
             Ok(TemporalFormula::W {
                 lhs: Box::new(lhs),
@@ -311,31 +311,56 @@ impl Parser {
         if self.eat_kw("X") {
             return Ok(TemporalFormula::X(Box::new(self.parse_temporal_unary()?)));
         }
-        if self.eat_kw("A") && self.eat(&TokenKind::LBracket) {
-            let lhs = self.parse_temporal()?;
+        if self.check_kw("A") && matches!(self.peek(1).kind, TokenKind::LBracket) {
+            self.bump();
+            self.bump();
+            let lhs = self.parse_temporal_implies(false)?;
             self.expect_kw("U")?;
-            let rhs = self.parse_temporal()?;
+            let rhs = self.parse_temporal_implies(true)?;
             self.expect(&TokenKind::RBracket, "']'")?;
             return Ok(TemporalFormula::AU {
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             });
         }
-        if self.eat_kw("E") && self.eat(&TokenKind::LBracket) {
-            let lhs = self.parse_temporal()?;
+        if self.check_kw("E") && matches!(self.peek(1).kind, TokenKind::LBracket) {
+            self.bump();
+            self.bump();
+            let lhs = self.parse_temporal_implies(false)?;
             self.expect_kw("U")?;
-            let rhs = self.parse_temporal()?;
+            let rhs = self.parse_temporal_implies(true)?;
             self.expect(&TokenKind::RBracket, "']'")?;
             return Ok(TemporalFormula::EU {
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             });
         }
-        if self.eat(&TokenKind::LParen) {
-            let inner = self.parse_temporal()?;
-            self.expect(&TokenKind::RParen, "')'")?;
-            return Ok(inner);
+        if self.check(&TokenKind::LParen) {
+            let save = self.pos;
+            self.bump();
+            if let Ok(inner) = self.parse_temporal()
+                && self.eat(&TokenKind::RParen)
+                && !matches!(
+                    self.cur().kind,
+                    TokenKind::EqEq
+                        | TokenKind::NotEq
+                        | TokenKind::Lt
+                        | TokenKind::Le
+                        | TokenKind::Gt
+                        | TokenKind::Ge
+                        | TokenKind::Plus
+                        | TokenKind::Minus
+                        | TokenKind::Star
+                        | TokenKind::Slash
+                        | TokenKind::Percent
+                        | TokenKind::Dot
+                )
+            {
+                return Ok(inner);
+            }
+            self.pos = save;
+            return Ok(TemporalFormula::Atom(self.parse_cmp(false)?));
         }
-        Ok(TemporalFormula::Atom(self.parse_expr(false)?))
+        Ok(TemporalFormula::Atom(self.parse_cmp(false)?))
     }
 }
