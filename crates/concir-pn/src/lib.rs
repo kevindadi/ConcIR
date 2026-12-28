@@ -36,10 +36,10 @@
 //! # Explicit Degradation Contract
 //!
 //! Cross-profile conversion (such as [`strip_to_pt_profile`] or [`export_pnml`]) never drops
-//! semantics silently: removed colors, variables, guards, updates, time windows, or broadcast
-//! arcs are appended as `OverApprox` entries in `envelope.degradations`. Downstream verdicts
-//! pass through `Verdict::sound_pass`, so `OverApprox` may prove `Safety` but never downgrades
-//! `Liveness` or `Relational` refinement checks from `Unknown` to `Pass`.
+//! semantics silently: removed colors, variables, guards, updates, or time windows are appended
+//! as `OverApprox` entries, while lossy broadcast-arc replacements are recorded as `Incomplete`.
+//! Downstream verdicts pass through `Verdict::sound_pass`, so `OverApprox` may prove `Safety`
+//! (not `DeadlockFree`/`Liveness`/`Relational`) and `Incomplete` always yields `Unknown`.
 //!
 //! # Unified Stuttering Refinement
 //!

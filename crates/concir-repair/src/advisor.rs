@@ -321,10 +321,69 @@ pub fn advise_from_refinement(
 /// Synthesize [`RepairAdvice`] from a [`PnVerifyReport`].
 pub fn advise_from_pn_report(
     unit: &ConcUnit,
-    _net: &PnModule,
+    net: &PnModule,
     report: &PnVerifyReport,
 ) -> RepairAdvice {
-    if !report.complete {
+    let is_req_net = unit.specs.iter().any(|s| s.name == net.name);
+    let failed = report
+        .results
+        .iter()
+        .find(|r| !r.deferred_to_smt && matches!(r.verdict, concir_core::verdict::Verdict::Fail { .. }));
+    if let Some(r) = failed {
+        let (class, tier, msg) = if is_req_net {
+            (
+                FailureClass::RequirementConflict,
+                RepairLoop::Loop3UserReqClarification,
+                format!("{}: {}", r.id, r.detail),
+            )
+        } else if r.kind == "deadlock_free" {
+            (
+                FailureClass::ProtocolDeadlock,
+                RepairLoop::Loop2DesignEscalation,
+                r.detail.clone(),
+            )
+        } else {
+            (
+                FailureClass::RefinementSyncMismatch,
+                RepairLoop::Loop2DesignEscalation,
+                format!("{}: {}", r.id, r.detail),
+            )
+        };
+        let mut advice = RepairAdvice::new(class, tier, msg, unit);
+        advice.blame_locations.push(r.loc.clone());
+        if !r.witness_steps.is_empty() {
+            advice.folded_causal_witness = r
+                .witness_steps
+                .iter()
+                .filter(|st| !matches!(st.label, ActionLabel::Tau))
+                .enumerate()
+                .map(|(i, st)| {
+                    let action = match &st.label {
+                        ActionLabel::Milestone(m) => format!("emit {m}"),
+                        ActionLabel::Sync { op, resource } => format!("{op}({resource})"),
+                        ActionLabel::FnComplete(f) => format!("complete({f})"),
+                        ActionLabel::Tau => unreachable!(),
+                    };
+                    CausalStep {
+                        seq: i + 1,
+                        action,
+                        label: st.label.clone(),
+                        loc: st.loc.clone(),
+                        req_ids: st.loc.req_ids().into_iter().map(str::to_string).collect(),
+                    }
+                })
+                .collect();
+        }
+        return advice;
+    }
+
+    let is_truncated = report.boundary.reasons.iter().any(|b| {
+        b.kind.contains("truncat")
+            || b.kind.contains("bound")
+            || b.kind.contains("max_states")
+            || b.kind.contains("max_depth")
+    });
+    if !report.complete && (is_truncated || report.boundary.reasons.is_empty()) {
         let mut advice = RepairAdvice::new(
             FailureClass::StateSpaceTruncated,
             RepairLoop::Loop2DesignEscalation,
@@ -336,30 +395,13 @@ pub fn advise_from_pn_report(
             .push("Increase max_states/max_depth once or tighten bounded domains without weakening verify rules.".into());
         return advice;
     }
-    let failed = report
-        .results
-        .iter()
-        .find(|r| !r.deferred_to_smt && matches!(r.verdict, concir_core::verdict::Verdict::Fail { .. }));
-    let (class, msg, loc) = match failed {
-        Some(r) if r.kind == "deadlock_free" => (
-            FailureClass::ProtocolDeadlock,
-            r.detail.clone(),
-            r.loc.clone(),
-        ),
-        Some(r) => (
-            FailureClass::RefinementSyncMismatch,
-            format!("{}: {}", r.id, r.detail),
-            r.loc.clone(),
-        ),
-        None => (
-            FailureClass::SoundnessBoundaryIncomplete,
-            "Verification did not produce a sound PASS.".into(),
-            Location::Unknown,
-        ),
-    };
-    let mut advice = RepairAdvice::new(class, RepairLoop::Loop2DesignEscalation, msg, unit);
-    advice.blame_locations.push(loc);
-    advice
+
+    RepairAdvice::new(
+        FailureClass::SoundnessBoundaryIncomplete,
+        RepairLoop::Loop1LocalCode,
+        "Verification did not produce a sound PASS (soundness boundary incomplete).",
+        unit,
+    )
 }
 
 /// Synthesize [`RepairAdvice`] when `diff_requirements` catches dropped or weakened requirements.
@@ -539,15 +581,24 @@ pub fn advise_from_mir_facts(unit: Option<&ConcUnit>, facts: &MirFacts) -> Optio
     None
 }
 
-/// Convert any JSON report emitted by `concir` (`verify-req`, `verify-design`,
-/// `verify-domain`, `analyze-crate`, `verify-refinement`) into structured [`RepairAdvice`].
-pub fn advise_from_json_report(unit: &ConcUnit, report: &serde_json::Value) -> RepairAdvice {
-    if let Some(adv_val) = report.get("advice").filter(|v| !v.is_null())
-        && let Ok(adv) = serde_json::from_value::<RepairAdvice>(adv_val.clone())
+/// Convert any JSON report emitted by `concir` (`check`, `verify-req`, `verify-design`,
+/// `verify-domain`, `analyze-crate`, `verify-refinement`) into structured [`RepairAdvice`],
+/// returning `None` when the report passed cleanly with no errors or incomplete boundaries.
+pub fn advise_from_json_report(unit: &ConcUnit, report: &serde_json::Value) -> Option<RepairAdvice> {
+    let embedded = report
+        .get("advice")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<RepairAdvice>(v.clone()).ok());
+    if let Some(ref adv) = embedded
+        && !matches!(
+            adv.failure_class,
+            FailureClass::SoundnessBoundaryIncomplete | FailureClass::StateSpaceTruncated
+        )
     {
-        return adv;
+        return Some(adv.clone());
     }
 
+    // 1. Concrete SMT failures.
     if let Some(rows) = report
         .get("domain_smt")
         .and_then(|d| d.get("rows"))
@@ -555,7 +606,10 @@ pub fn advise_from_json_report(unit: &ConcUnit, report: &serde_json::Value) -> R
         .and_then(|r| r.as_array())
     {
         for row in rows {
-            if row.get("verdict").and_then(|v| v.get("status")).and_then(|s| s.as_str())
+            if row
+                .get("verdict")
+                .and_then(|v| v.get("status"))
+                .and_then(|s| s.as_str())
                 == Some("fail")
             {
                 let rule_id = row
@@ -576,11 +630,12 @@ pub fn advise_from_json_report(unit: &ConcUnit, report: &serde_json::Value) -> R
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or(Location::Unknown);
-                return advise_from_smt_failure(unit, rule_id, exit_kind, model, loc);
+                return Some(advise_from_smt_failure(unit, rule_id, exit_kind, model, loc));
             }
         }
     }
 
+    // 2. Concrete refinement violations (preserving blame locations).
     if let Some(viols) = report
         .get("refinement")
         .and_then(|r| r.get("violations"))
@@ -601,27 +656,136 @@ pub fn advise_from_json_report(unit: &ConcUnit, report: &serde_json::Value) -> R
             _ => FailureClass::RefinementSyncMismatch,
         };
         let mut advice = RepairAdvice::new(class, RepairLoop::Loop2DesignEscalation, msg, unit);
+        if let Some(locs) = first.get("locs").and_then(|l| l.as_array()) {
+            for lv in locs {
+                if let Ok(loc) = serde_json::from_value::<Location>(lv.clone()) {
+                    advice.blame_locations.push(loc);
+                }
+            }
+        }
         advice.repair_guidance.push(
             "Adjust synchronization in `design` so refinement holds without weakening any requirement.".into(),
         );
-        return advice;
+        return Some(advice);
+    }
+
+    // 3. Concrete protocol failures (`results` or `protocol.results`).
+    if let Some(results) = report
+        .get("protocol")
+        .and_then(|p| p.get("results"))
+        .or_else(|| report.get("results"))
+        .and_then(|r| r.as_array())
+    {
+        for row in results {
+            if row
+                .get("verdict")
+                .and_then(|v| v.get("status"))
+                .and_then(|s| s.as_str())
+                == Some("fail")
+            {
+                let id = row.get("id").and_then(|s| s.as_str()).unwrap_or("rule");
+                let kind = row.get("kind").and_then(|s| s.as_str()).unwrap_or("");
+                let detail = row
+                    .get("detail")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("protocol failure");
+                let loc: Location = row
+                    .get("loc")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or(Location::Unknown);
+                let class = if kind == "deadlock_free" {
+                    FailureClass::ProtocolDeadlock
+                } else {
+                    FailureClass::RefinementSyncMismatch
+                };
+                let mut advice = RepairAdvice::new(
+                    class,
+                    RepairLoop::Loop2DesignEscalation,
+                    format!("{id}: {detail}"),
+                    unit,
+                );
+                advice.blame_locations.push(loc);
+                return Some(advice);
+            }
+        }
+    }
+
+    // 4. Static diagnostics (`check` report).
+    if let Some(diags_val) = report.get("diagnostics")
+        && let Ok(diags) =
+            serde_json::from_value::<Vec<concir_core::verdict::Diagnostic>>(diags_val.clone())
+    {
+        let errors: Vec<_> = diags
+            .into_iter()
+            .filter(|d| d.severity == concir_core::verdict::Severity::Error)
+            .collect();
+        if !errors.is_empty() {
+            return Some(advise_from_diagnostics(unit, &errors));
+        }
+    }
+
+    // 5. Fallback to embedded Unknown advice if present.
+    if let Some(adv) = embedded {
+        return Some(adv);
     }
 
     let overall_status = report
         .get("overall")
         .and_then(|o| o.get("status"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("unknown");
+        .and_then(|s| s.as_str());
+    let valid_flag = report.get("valid").and_then(|v| v.as_bool());
+    let complete_flag = report.get("complete").and_then(|v| v.as_bool());
+    let boundary_complete = report
+        .get("soundness_boundary")
+        .and_then(|b| b.get("complete"))
+        .and_then(|v| v.as_bool());
+
+    if overall_status == Some("pass")
+        && complete_flag != Some(false)
+        && boundary_complete != Some(false)
+    {
+        return None;
+    }
+    if valid_flag == Some(true) && overall_status.is_none() {
+        return None;
+    }
+
     let reason = report
         .get("overall")
         .and_then(|o| o.get("witness").or_else(|| o.get("reason")))
         .and_then(|s| s.as_str())
         .unwrap_or("verification did not pass");
 
-    let (class, tier) = if overall_status == "unknown" {
-        (FailureClass::SoundnessBoundaryIncomplete, RepairLoop::Loop1LocalCode)
+    let is_truncated = report
+        .get("soundness_boundary")
+        .or_else(|| report.get("boundary"))
+        .and_then(|b| b.get("reasons"))
+        .and_then(|r| r.as_array())
+        .is_some_and(|reasons| {
+            reasons.iter().any(|r| {
+                r.get("kind")
+                    .and_then(|k| k.as_str())
+                    .is_some_and(|k| k.contains("truncat") || k.contains("bound"))
+            })
+        })
+        || (complete_flag == Some(false) && boundary_complete != Some(false));
+
+    let (class, tier) = if is_truncated {
+        (
+            FailureClass::StateSpaceTruncated,
+            RepairLoop::Loop2DesignEscalation,
+        )
+    } else if overall_status == Some("unknown") || boundary_complete == Some(false) {
+        (
+            FailureClass::SoundnessBoundaryIncomplete,
+            RepairLoop::Loop1LocalCode,
+        )
     } else {
-        (FailureClass::ProtocolDeadlock, RepairLoop::Loop2DesignEscalation)
+        (
+            FailureClass::ProtocolDeadlock,
+            RepairLoop::Loop2DesignEscalation,
+        )
     };
-    RepairAdvice::new(class, tier, reason, unit)
+    Some(RepairAdvice::new(class, tier, reason, unit))
 }

@@ -32,6 +32,7 @@ fn all_six_sync_benchmarks_emit_compilable_forbid_unsafe_anchor_rust() {
         let generated = emit_anchor_crate(design);
 
         let lib_src = &generated.files["src/lib.rs"];
+        assert!(!generated.files["Cargo.toml"].contains("tokio"));
         assert!(lib_src.contains("#![forbid(unsafe_code)]"));
         assert!(lib_src.contains("Guarded_"));
         assert!(lib_src.contains("@hole_begin("));
@@ -64,4 +65,97 @@ fn all_six_sync_benchmarks_emit_compilable_forbid_unsafe_anchor_rust() {
     }
 
     let _ = fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn async_pipeline_emits_compilable_tokio_crate() {
+    let src_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("examples")
+        .join("async_pipeline.cir");
+    let src = fs::read_to_string(&src_path).expect("read async_pipeline.cir");
+    let unit = parse_str(&src, FileId(0)).expect("parse async_pipeline.cir");
+    let generated = emit_anchor_crate(&unit.designs[0]);
+
+    let cargo_toml = &generated.files["Cargo.toml"];
+    let lib_src = &generated.files["src/lib.rs"];
+    assert!(cargo_toml.contains("tokio = { version = \"1\", features = [\"full\"] }"));
+    assert!(lib_src.contains("#![forbid(unsafe_code)]"));
+    assert!(lib_src.contains("tokio::sync::Mutex"));
+    assert!(lib_src.contains("pub async fn task_worker"));
+    assert!(lib_src.contains("pub async fn fn_flush_remote"));
+    assert!(lib_src.contains(".await"));
+
+    let out_dir = std::env::temp_dir().join("concir_v2_codegen_tokio_async_pipeline");
+    let _ = fs::remove_dir_all(&out_dir);
+    write_crate_to_dir(&generated, &out_dir).expect("write generated crate");
+
+    let output = Command::new("cargo")
+        .args(["check", "--offline", "--manifest-path"])
+        .arg(out_dir.join("Cargo.toml"))
+        .output()
+        .expect("invoke cargo check --offline");
+    let _ = fs::remove_dir_all(&out_dir);
+    assert!(
+        output.status.success(),
+        "generated tokio crate for async_pipeline.cir failed cargo check --offline!\nstderr:\n{}\n---lib.rs---\n{lib_src}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn blocking_multi_arm_select_emits_compilable_tokio_select() {
+    let src = r#"
+design MultiSelect {
+    mutex state {
+        last: 0..=10 = 0
+    }
+    channel ch1: 0..=10[2]
+    channel ch2: 0..=10[2]
+
+    task consumer {
+        select {
+            recv ch1 -> a => {
+                lock state {
+                    state.last = a
+                }
+            }
+            recv ch2 -> b => {
+                lock state {
+                    state.last = b
+                }
+            }
+        }
+    }
+
+    entry main {
+        let h = spawn consumer()
+        join h
+    }
+}
+"#;
+    let unit = parse_str(src, FileId(0)).expect("parse MultiSelect");
+    let generated = emit_anchor_crate(&unit.designs[0]);
+
+    let cargo_toml = &generated.files["Cargo.toml"];
+    let lib_src = &generated.files["src/lib.rs"];
+    assert!(cargo_toml.contains("tokio = { version = \"1\", features = [\"full\"] }"));
+    assert!(lib_src.contains("tokio::select!"));
+
+    let out_dir = std::env::temp_dir().join("concir_v2_codegen_tokio_multi_select");
+    let _ = fs::remove_dir_all(&out_dir);
+    write_crate_to_dir(&generated, &out_dir).expect("write generated crate");
+
+    let output = Command::new("cargo")
+        .args(["check", "--offline", "--manifest-path"])
+        .arg(out_dir.join("Cargo.toml"))
+        .output()
+        .expect("invoke cargo check --offline");
+    let _ = fs::remove_dir_all(&out_dir);
+    assert!(
+        output.status.success(),
+        "generated tokio crate for MultiSelect failed cargo check --offline!\nstderr:\n{}\n---lib.rs---\n{lib_src}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

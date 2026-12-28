@@ -57,7 +57,7 @@ pub enum MirTerm {
     },
     SwitchInt {
         discr: String,
-        targets: Vec<(i128, u32)>,
+        targets: Vec<(u128, u32)>,
         otherwise: u32,
         loc: Location,
     },
@@ -142,16 +142,28 @@ pub fn parse_mir_text(text: &str, crate_dir: &Path) -> Vec<MirFn> {
     let mut fns = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
+    let mut skip_ctfe = false;
 
     while i < lines.len() {
         let trimmed = lines[i].trim();
+        if trimmed.starts_with("// MIR FOR CTFE") {
+            skip_ctfe = true;
+            i += 1;
+            continue;
+        }
         if trimmed.starts_with("fn ")
             && trimmed.ends_with('{')
             && let Some((mir_fn, next_i)) = parse_fn(&lines, i, crate_dir)
         {
-            fns.push(mir_fn);
+            if !skip_ctfe {
+                fns.push(mir_fn);
+            }
+            skip_ctfe = false;
             i = next_i;
             continue;
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with("//") {
+            skip_ctfe = false;
         }
         i += 1;
     }
@@ -323,24 +335,12 @@ fn parse_fn(lines: &[&str], start: usize, crate_dir: &Path) -> Option<(MirFn, us
 
 fn parse_params(s: &str) -> Vec<(u32, String)> {
     let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    let bytes = s.as_bytes();
-    for i in 0..=bytes.len() {
-        let ch = if i == bytes.len() { b',' } else { bytes[i] };
-        match ch {
-            b'<' | b'(' | b'[' => depth += 1,
-            b'>' | b')' | b']' => depth -= 1,
-            b',' if depth == 0 => {
-                let item = s[start..i].trim();
-                start = i + 1;
-                if let Some((lhs, rhs)) = item.split_once(':')
-                    && let Some(id) = parse_local_id(lhs.trim())
-                {
-                    out.push((id, rhs.trim().to_string()));
-                }
-            }
-            _ => {}
+    for item in split_top_commas(s) {
+        let item = item.trim();
+        if let Some((lhs, rhs)) = split_single_colon(item)
+            && let Some(id) = parse_local_id(lhs.trim())
+        {
+            out.push((id, rhs.trim().to_string()));
         }
     }
     out
@@ -362,8 +362,8 @@ fn parse_suspend_variant(code: &str) -> Option<(String, Vec<String>)> {
         .trim_end_matches(',')
         .strip_prefix('[')?
         .strip_suffix(']')?;
-    let fields = inner
-        .split(',')
+    let fields = split_top_commas(inner)
+        .into_iter()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -432,12 +432,12 @@ fn parse_terminator(code: &str, loc: Location) -> Option<MirTerm> {
             .unwrap_or_default();
         let rest = clean[close + 1..].trim();
         let (target, unwind) = parse_success_unwind(rest);
-        let is_expected = expected && cond != "const false";
+        let target = target?;
         return Some(MirTerm::Assert {
             cond,
-            expected: is_expected,
+            expected,
             msg,
-            target: target.unwrap_or(0),
+            target,
             unwind,
             loc,
         });
@@ -451,20 +451,19 @@ fn parse_terminator(code: &str, loc: Location) -> Option<MirTerm> {
         let b_close = rest.rfind(']')?;
         let table = &rest[b_open + 1..b_close];
         let mut targets = Vec::new();
-        let mut otherwise = 0u32;
-        for part in table.split(',') {
+        let mut otherwise: Option<u32> = None;
+        for part in split_top_commas(table) {
             let p = part.trim();
             if let Some(ow) = p.strip_prefix("otherwise: bb") {
-                if let Some(bb) = parse_bb_num(ow) {
-                    otherwise = bb;
-                }
+                otherwise = parse_bb_num(ow);
             } else if let Some((val_s, bb_s)) = p.split_once(": bb")
-                && let Ok(val) = val_s.trim().parse::<i128>()
+                && let Ok(val) = val_s.trim().parse::<u128>()
                 && let Some(bb) = parse_bb_num(bb_s)
             {
                 targets.push((val, bb));
             }
         }
+        let otherwise = otherwise?;
         return Some(MirTerm::SwitchInt {
             discr,
             targets,
@@ -473,7 +472,7 @@ fn parse_terminator(code: &str, loc: Location) -> Option<MirTerm> {
         });
     }
     // Call terminator: `dest = func(args) -> [return: bbX, unwind: bbY]`
-    if let Some((call_part, edge_part)) = clean.split_once(" -> ") {
+    if let Some((call_part, edge_part)) = split_top_arrow(clean) {
         let (dest, expr) = match split_top_assign(call_part) {
             Some((d, e)) => (Some(d.trim().to_string()), e.trim()),
             None => (None, call_part.trim()),
@@ -545,10 +544,11 @@ pub fn parse_local_id(s: &str) -> Option<u32> {
 
 /// Split trailing `// ... at <file>:<line>:<col>: ...` safely even when `<file>` has a Windows drive colon.
 fn split_span_comment<'a>(line: &'a str, crate_dir: &Path) -> (&'a str, Location) {
-    let Some((code, comment)) = line.split_once("//") else {
+    let Some(slash_pos) = find_line_comment(line) else {
         return (line.trim(), Location::Unknown);
     };
-    let code = code.trim();
+    let code = line[..slash_pos].trim();
+    let comment = &line[slash_pos + 2..];
     let Some(at_pos) = comment.rfind(" at ") else {
         return (code, Location::Unknown);
     };
@@ -562,10 +562,23 @@ fn split_span_comment<'a>(line: &'a str, crate_dir: &Path) -> (&'a str, Location
     if let (Some(col_s), Some(line_s), Some(file_s)) = (col_s, line_s, file_s)
         && let (Ok(col), Ok(ln)) = (col_s.parse::<u32>(), line_s.parse::<u32>())
     {
-        let normalized_dir = crate_dir.to_string_lossy().replace('\\', "/");
-        let mut file = file_s.replace('\\', "/");
-        if let Some(stripped) = file.strip_prefix(&normalized_dir) {
-            file = stripped.trim_start_matches('/').to_string();
+        let normalized_dir = normalize_mir_path(&crate_dir.to_string_lossy());
+        let mut file = normalize_mir_path(file_s);
+        let prefix_match = if cfg!(windows) {
+            let f_low = file.to_ascii_lowercase();
+            let d_low = normalized_dir.to_ascii_lowercase();
+            f_low == d_low
+                || (f_low.starts_with(&d_low)
+                    && file.as_bytes().get(normalized_dir.len()) == Some(&b'/'))
+        } else {
+            file == normalized_dir
+                || (file.starts_with(&normalized_dir)
+                    && file.as_bytes().get(normalized_dir.len()) == Some(&b'/'))
+        };
+        if prefix_match {
+            file = file[normalized_dir.len()..]
+                .trim_start_matches('/')
+                .to_string();
         }
         return (
             code,
@@ -581,16 +594,134 @@ fn split_span_comment<'a>(line: &'a str, crate_dir: &Path) -> (&'a str, Location
     (code, Location::Unknown)
 }
 
+fn normalize_mir_path(raw: &str) -> String {
+    let mut p = raw.replace('\\', "/");
+    if let Some(rest) = p.strip_prefix("//?/") {
+        p = rest.to_string();
+    }
+    while p.len() > 3 && p.ends_with('/') {
+        p.pop();
+    }
+    p
+}
+
+fn find_line_comment(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_str_or_char(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_str_or_char(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) == Some(&b'"') {
+        let mut j = i + 1;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                j = (j + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return Some(bytes.len());
+    }
+    if bytes.get(i) == Some(&b'\'') {
+        if bytes.get(i + 1) == Some(&b'\\') {
+            let mut j = i + 2;
+            if j < bytes.len() {
+                j += 1;
+                while j < bytes.len() && j - i <= 12 {
+                    if bytes[j] == b'\'' {
+                        return Some(j + 1);
+                    }
+                    j += 1;
+                }
+            }
+        } else if i + 2 < bytes.len() && bytes[i + 1] != b'\'' && bytes[i + 2] == b'\'' {
+            return Some(i + 3);
+        }
+    }
+    None
+}
+
+fn split_single_colon(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_str_or_char(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|p| bytes[p]);
+        match bytes[i] {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b'>' if prev != Some(b'-') && prev != Some(b'=') => depth -= 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b':' if depth == 0 => {
+                if bytes.get(i + 1) == Some(&b':') {
+                    i += 2;
+                    continue;
+                }
+                return Some((&s[..i], &s[i + 1..]));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_arrow(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_str_or_char(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|p| bytes[p]);
+        match bytes[i] {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b'>' if prev != Some(b'-') && prev != Some(b'=') => depth -= 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b' ' if depth == 0 && s[i..].starts_with(" -> ") => {
+                return Some((&s[..i], &s[i + 4..]));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn split_top_assign(s: &str) -> Option<(&str, &str)> {
     let bytes = s.as_bytes();
     let mut depth = 0i32;
     let mut i = 0;
     while i < bytes.len() {
+        if let Some(next_i) = skip_str_or_char(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|p| bytes[p]);
         match bytes[i] {
             b'(' | b'[' | b'{' | b'<' => depth += 1,
-            b')' | b']' | b'}' | b'>' => depth -= 1,
+            b'>' if prev != Some(b'-') && prev != Some(b'=') => depth -= 1,
+            b')' | b']' | b'}' => depth -= 1,
             b'=' if depth == 0 => {
-                let prev = i.checked_sub(1).map(|p| bytes[p]);
                 let next = bytes.get(i + 1).copied();
                 if prev != Some(b'=')
                     && prev != Some(b'!')
@@ -612,13 +743,20 @@ fn split_top_assign(s: &str) -> Option<(&str, &str)> {
 fn find_call_open_paren(expr: &str) -> Option<usize> {
     let bytes = expr.as_bytes();
     let mut depth_angle = 0i32;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_str_or_char(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|p| bytes[p]);
+        match bytes[i] {
             b'<' => depth_angle += 1,
-            b'>' => depth_angle -= 1,
+            b'>' if prev != Some(b'-') && prev != Some(b'=') => depth_angle -= 1,
             b'(' if depth_angle == 0 => return Some(i),
             _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -629,8 +767,13 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
         return None;
     }
     let mut depth = 0i32;
-    for (i, &b) in bytes.iter().enumerate().skip(open_idx) {
-        match b {
+    let mut i = open_idx;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_str_or_char(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        match bytes[i] {
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;
@@ -640,6 +783,7 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
             }
             _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -648,26 +792,18 @@ fn split_top_commas(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
     let mut depth = 0i32;
-    let mut in_str = false;
     let mut start = 0usize;
     let mut i = 0;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
+        if let Some(next_i) = skip_str_or_char(bytes, i) {
+            i = next_i;
             continue;
         }
-        match b {
-            b'"' => in_str = true,
+        let prev = i.checked_sub(1).map(|p| bytes[p]);
+        match bytes[i] {
             b'(' | b'[' | b'{' | b'<' => depth += 1,
-            b')' | b']' | b'}' | b'>' => depth -= 1,
+            b'>' if prev != Some(b'-') && prev != Some(b'=') => depth -= 1,
+            b')' | b']' | b'}' => depth -= 1,
             b',' if depth == 0 => {
                 out.push(&s[start..i]);
                 start = i + 1;

@@ -69,12 +69,13 @@ pub fn extract_crate_mir(crate_dir: &Path) -> Result<MirExtractionResult, String
     };
 
     let meta = source_meta::collect_source_meta(crate_dir)?;
-    let mir_fns = mir_parser::run_rustc_emit_mir(&entry, crate_dir)?;
+    let rel_entry = entry.strip_prefix(crate_dir).unwrap_or(&entry);
+    let mir_fns = mir_parser::run_rustc_emit_mir(rel_entry, crate_dir)?;
     let mir_functions = mir_fns.len();
 
     let (facts, raw_ptr_seen) = analyze_facts::analyze_mir_facts(&mir_fns, &meta);
     let mut cs = build_cs::extract_cs_from_mir(&mir_fns, &meta, facts);
-    if raw_ptr_seen && cs.facts.soundness_boundary.complete {
+    if raw_ptr_seen {
         cs.facts.soundness_boundary.push_reason(
             "raw_pointer_mir",
             "MIR contains raw pointer cast or dereference outside modeled safe references",

@@ -1,22 +1,22 @@
 //! Command implementations for `concir`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 use concir_codegen::{emit_anchor_crate, write_crate_to_dir};
 use concir_core::interfaces::DialectVerifier;
 use concir_core::loc::FileId;
-use concir_core::verdict::{Verdict, VerifyReport};
+use concir_core::verdict::{Severity, Verdict, VerifyReport};
 use concir_dialects::{diff_requirements, ConcUnit};
 use concir_dsl::{format_unit, parse_str};
 use concir_passes::{extract_design_cs, lower_design_to_pn, lower_req_to_pn};
 use concir_pn::{
-    check_pn_refinement, explore_pn, export_dot, export_external, export_pnml,
-    strip_to_pt_profile, verify_pn_obligations, AlphabetFilter, ExplorationBounds, ExternalFormat,
-    RefinementConfig,
+    check_pn_refinement, explore_pn, export_dot, export_external, strip_to_pt_profile,
+    verify_pn_obligations, AlphabetFilter, ExplorationBounds, ExternalFormat, RefinementConfig,
 };
 use concir_repair::{repair_lock_order, AutoRepairOutcome, GateDecision, RepairSession};
-use concir_smt::{verify_domain_invariants, SolverKind};
+use concir_smt::{verify_domain_invariants_with_options, SolverKind};
 
 pub fn dispatch(cmd: &str, args: &[String]) -> u8 {
     match cmd {
@@ -36,12 +36,102 @@ pub fn dispatch(cmd: &str, args: &[String]) -> u8 {
         "analyze-crate" => crate::code_commands::cmd_analyze_crate(args),
         "verify-refinement" => crate::code_commands::cmd_verify_refinement(args),
         "bench" => crate::code_commands::cmd_bench(args),
-        "mcp-schema" => crate::code_commands::cmd_mcp_schema(),
+        "mcp-schema" => crate::code_commands::cmd_mcp_schema(args),
         other => {
             eprintln!("unknown command '{other}' (run with --help)");
             2
         }
     }
+}
+
+pub(crate) struct ParsedArgs {
+    pub positionals: Vec<String>,
+    pub values: BTreeMap<String, String>,
+    pub multi_values: BTreeMap<String, Vec<String>>,
+    pub flags: BTreeSet<String>,
+}
+
+impl ParsedArgs {
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(String::as_str)
+    }
+
+    pub fn get_multi(&self, name: &str) -> Vec<String> {
+        self.multi_values.get(name).cloned().unwrap_or_default()
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.flags.contains(name)
+    }
+}
+
+pub(crate) fn parse_args(
+    args: &[String],
+    value_flags: &[&str],
+    multi_value_flags: &[&str],
+    bool_flags: &[&str],
+) -> Result<ParsedArgs, String> {
+    let mut parsed = ParsedArgs {
+        positionals: Vec::new(),
+        values: BTreeMap::new(),
+        multi_values: BTreeMap::new(),
+        flags: BTreeSet::new(),
+    };
+    let mut i = 0;
+    let mut after_sep = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if after_sep {
+            parsed.positionals.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if bool_flags.contains(&arg.as_str()) {
+            parsed.flags.insert(arg.clone());
+            i += 1;
+            continue;
+        }
+        if value_flags.contains(&arg.as_str()) {
+            let Some(val) = args.get(i + 1) else {
+                return Err(format!("missing value for option '{arg}'"));
+            };
+            if val.starts_with("--") {
+                return Err(format!("missing value for option '{arg}' (got '{val}')"));
+            }
+            if parsed.values.contains_key(arg) {
+                return Err(format!("duplicate option '{arg}'"));
+            }
+            parsed.values.insert(arg.clone(), val.clone());
+            i += 2;
+            continue;
+        }
+        if multi_value_flags.contains(&arg.as_str()) {
+            let Some(val) = args.get(i + 1) else {
+                return Err(format!("missing value for option '{arg}'"));
+            };
+            if val.starts_with("--") {
+                return Err(format!("missing value for option '{arg}' (got '{val}')"));
+            }
+            parsed
+                .multi_values
+                .entry(arg.clone())
+                .or_default()
+                .push(val.clone());
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            return Err(format!("unknown flag '{arg}'"));
+        }
+        parsed.positionals.push(arg.clone());
+        i += 1;
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn load_unit(path: &str) -> Result<ConcUnit, u8> {
@@ -55,17 +145,15 @@ pub(crate) fn load_unit(path: &str) -> Result<ConcUnit, u8> {
     })
 }
 
-pub(crate) fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == name)
-        .map(|w| w[1].as_str())
-}
-
-pub(crate) fn parse_solver(args: &[String]) -> SolverKind {
-    match flag_value(args, "--solver").unwrap_or("auto") {
-        "z3" => SolverKind::Z3,
-        "cvc5" => SolverKind::Cvc5,
-        _ => SolverKind::Auto,
+pub(crate) fn parse_solver_opt(raw: Option<&str>) -> Result<SolverKind, u8> {
+    match raw.unwrap_or("auto") {
+        "auto" => Ok(SolverKind::Auto),
+        "z3" => Ok(SolverKind::Z3),
+        "cvc5" => Ok(SolverKind::Cvc5),
+        other => {
+            eprintln!("unsupported solver '{other}' (expected auto|z3|cvc5)");
+            Err(2)
+        }
     }
 }
 
@@ -77,12 +165,28 @@ pub(crate) fn verdict_exit(v: &Verdict) -> u8 {
     }
 }
 
+fn has_dialect_errors(unit: &ConcUnit) -> Result<(), u8> {
+    let diags = unit.verify_dialect();
+    if diags.iter().any(|d| d.severity == Severity::Error) {
+        println!("{}", serde_json::to_string_pretty(&diags).unwrap_or_default());
+        return Err(2);
+    }
+    Ok(())
+}
+
 fn cmd_fmt(args: &[String]) -> u8 {
-    let Some(path) = args.first() else {
+    let parsed = match parse_args(args, &[], &[], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if parsed.positionals.len() != 1 {
         eprintln!("usage: concir fmt <file.cir>");
         return 2;
-    };
-    match load_unit(path) {
+    }
+    match load_unit(&parsed.positionals[0]) {
         Ok(unit) => {
             print!("{}", format_unit(&unit));
             0
@@ -92,29 +196,59 @@ fn cmd_fmt(args: &[String]) -> u8 {
 }
 
 fn cmd_check(args: &[String]) -> u8 {
-    let Some(path) = args.first() else {
+    let parsed = match parse_args(args, &[], &[], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if parsed.positionals.len() != 1 {
         eprintln!("usage: concir check <file.cir>");
         return 2;
+    }
+    let Ok(unit) = load_unit(&parsed.positionals[0]) else {
+        return 2;
     };
-    let Ok(unit) = load_unit(path) else { return 2 };
     let report = VerifyReport::from_diagnostics(unit.verify_dialect());
     println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
     if report.valid { 0 } else { 1 }
 }
 
 fn cmd_export_pn(args: &[String]) -> u8 {
-    let Some(path) = args.first() else {
+    let parsed = match parse_args(
+        args,
+        &["--format", "--profile", "--target"],
+        &[],
+        &["--with-meta"],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if parsed.positionals.len() != 1 {
         eprintln!(
             "usage: concir export-pn <file.cir> [--format json|unipn-json|dot|pnml|tina|lola|romeo|tapaal|oris] [--profile pt|full] [--target req|design] [--with-meta]"
         );
         return 2;
-    };
-    let Ok(unit) = load_unit(path) else { return 2 };
-    let target = flag_value(args, "--target").unwrap_or("design");
-    let format = flag_value(args, "--format").unwrap_or("json");
-    let profile = flag_value(args, "--profile").unwrap_or("full");
-    let with_meta = args.iter().any(|a| a == "--with-meta");
+    }
+    let path = &parsed.positionals[0];
+    let target = parsed.get("--target").unwrap_or("design");
+    if !matches!(target, "req" | "design") {
+        eprintln!("unsupported target '{target}' (expected req|design)");
+        return 2;
+    }
+    let format = parsed.get("--format").unwrap_or("json");
+    let profile = parsed.get("--profile").unwrap_or("full");
+    if !matches!(profile, "pt" | "full") {
+        eprintln!("unsupported profile '{profile}' (expected pt|full)");
+        return 2;
+    }
+    let with_meta = parsed.has("--with-meta");
 
+    let Ok(unit) = load_unit(path) else { return 2 };
     let raw_net = if target == "req" {
         let Some(spec) = unit.specs.first() else {
             eprintln!("no spec block in '{path}'");
@@ -126,12 +260,27 @@ fn cmd_export_pn(args: &[String]) -> u8 {
             eprintln!("no design block in '{path}'");
             return 2;
         };
-        let refined = design.refines.as_ref().and_then(|p| unit.find_spec(p));
+        let refined = if let Some(ref p) = design.refines {
+            let Some(spec) = unit.find_spec(p) else {
+                eprintln!(
+                    "design '{}' refines unresolved spec '{}'",
+                    design.name,
+                    p.join("::")
+                );
+                return 2;
+            };
+            Some(spec)
+        } else {
+            None
+        };
         lower_design_to_pn(design, refined)
     };
-    let Ok(mut net) = raw_net else {
-        eprintln!("failed lowering to pn");
-        return 2;
+    let mut net = match raw_net {
+        Ok(n) => n,
+        Err(diags) => {
+            println!("{}", serde_json::to_string_pretty(&diags).unwrap_or_default());
+            return 2;
+        }
     };
     if profile == "pt" {
         net = strip_to_pt_profile(&net);
@@ -150,10 +299,6 @@ fn cmd_export_pn(args: &[String]) -> u8 {
             } else {
                 print!("{dot}");
             }
-        }
-        "pnml" if !with_meta => {
-            let (xml, _deg) = export_pnml(&net);
-            print!("{xml}");
         }
         other => {
             let Some(ext_fmt) = ExternalFormat::parse(other) else {
@@ -184,18 +329,30 @@ fn cmd_export_pn(args: &[String]) -> u8 {
 }
 
 fn cmd_verify_req(args: &[String]) -> u8 {
-    let Some(path) = args.first() else {
+    let parsed = match parse_args(args, &[], &[], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if parsed.positionals.len() != 1 {
         eprintln!("usage: concir verify-req <file.cir>");
         return 2;
+    }
+    let Ok(unit) = load_unit(&parsed.positionals[0]) else {
+        return 2;
     };
-    let Ok(unit) = load_unit(path) else { return 2 };
     let Some(spec) = unit.specs.first() else {
         eprintln!("no spec block found");
         return 2;
     };
-    let Ok(pn_req) = lower_req_to_pn(spec) else {
-        eprintln!("failed lowering spec to pn");
-        return 2;
+    let pn_req = match lower_req_to_pn(spec) {
+        Ok(n) => n,
+        Err(diags) => {
+            println!("{}", serde_json::to_string_pretty(&diags).unwrap_or_default());
+            return 2;
+        }
     };
     let graph = explore_pn(&pn_req, ExplorationBounds::default());
     let rep = verify_pn_obligations(&pn_req, &graph, &spec.verifies);
@@ -204,57 +361,112 @@ fn cmd_verify_req(args: &[String]) -> u8 {
 }
 
 fn cmd_verify_domain(args: &[String]) -> u8 {
-    let Some(path) = args.first() else {
+    let parsed = match parse_args(args, &["--solver"], &[], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if parsed.positionals.len() != 1 {
         eprintln!("usage: concir verify-domain <file.cir> [--solver auto|z3|cvc5]");
         return 2;
+    }
+    let Ok(solver) = parse_solver_opt(parsed.get("--solver")) else {
+        return 2;
     };
-    let Ok(unit) = load_unit(path) else { return 2 };
+    let Ok(unit) = load_unit(&parsed.positionals[0]) else {
+        return 2;
+    };
     let Some(design) = unit.designs.first() else {
         eprintln!("no design block found");
         return 2;
     };
+    let mut all_verifies = design.verifies.clone();
+    all_verifies.extend(unit.verifies.iter().cloned());
     let cs = extract_design_cs(design);
-    let rep = verify_domain_invariants(&cs, &design.verifies, parse_solver(args));
+    let rep = verify_domain_invariants_with_options(&cs, &all_verifies, solver, true);
     println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
     verdict_exit(&rep.overall)
 }
 
 fn cmd_verify_design(args: &[String]) -> u8 {
-    let Some(path) = args.first() else {
+    let parsed = match parse_args(args, &["--solver", "--format"], &[], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if parsed.positionals.len() != 1 {
         eprintln!("usage: concir verify-design <file.cir> [--solver auto|z3|cvc5] [--format json|sarif]");
         return 2;
-    };
-    let format = flag_value(args, "--format").unwrap_or("json");
+    }
+    let path = &parsed.positionals[0];
+    let format = parsed.get("--format").unwrap_or("json");
     if !matches!(format, "json" | "sarif") {
         eprintln!("unsupported format '{format}' (expected json|sarif)");
         return 2;
     }
+    let Ok(solver) = parse_solver_opt(parsed.get("--solver")) else {
+        return 2;
+    };
     let Ok(unit) = load_unit(path) else { return 2 };
+    if has_dialect_errors(&unit).is_err() {
+        return 2;
+    }
     let Some(design) = unit.designs.first() else {
         eprintln!("no design block found");
         return 2;
     };
-    let bounds = ExplorationBounds::default();
-    let refined = design.refines.as_ref().and_then(|p| unit.find_spec(p));
-    let Ok(pn_design) = lower_design_to_pn(design, refined) else {
-        eprintln!("failed lowering design");
-        return 2;
+    let refined = if let Some(ref p) = design.refines {
+        let Some(spec) = unit.find_spec(p) else {
+            eprintln!(
+                "design '{}' refines unresolved spec '{}'",
+                design.name,
+                p.join("::")
+            );
+            return 2;
+        };
+        Some(spec)
+    } else {
+        None
     };
-    let graph = explore_pn(&pn_design, bounds);
-    let protocol = verify_pn_obligations(&pn_design, &graph, &design.verifies);
 
-    let refinement = refined.and_then(|spec| {
-        let pn_req = lower_req_to_pn(spec).ok()?;
+    let bounds = ExplorationBounds::default();
+    let pn_design = match lower_design_to_pn(design, refined) {
+        Ok(n) => n,
+        Err(diags) => {
+            println!("{}", serde_json::to_string_pretty(&diags).unwrap_or_default());
+            return 2;
+        }
+    };
+    let mut all_verifies = design.verifies.clone();
+    all_verifies.extend(unit.verifies.iter().cloned());
+
+    let graph = explore_pn(&pn_design, bounds);
+    let protocol = verify_pn_obligations(&pn_design, &graph, &all_verifies);
+
+    let refinement = if let Some(spec) = refined {
+        let pn_req = match lower_req_to_pn(spec) {
+            Ok(n) => n,
+            Err(diags) => {
+                println!("{}", serde_json::to_string_pretty(&diags).unwrap_or_default());
+                return 2;
+            }
+        };
         let cfg = RefinementConfig {
             alphabet_filter: AlphabetFilter::MilestoneOnly,
             gluing_rules: pn_design.envelope.gluing.clone(),
             ..RefinementConfig::default()
         };
         Some(check_pn_refinement(&pn_req, &pn_design, &cfg, bounds))
-    });
+    } else {
+        None
+    };
 
     let cs = extract_design_cs(design);
-    let domain = verify_domain_invariants(&cs, &design.verifies, parse_solver(args));
+    let domain = verify_domain_invariants_with_options(&cs, &all_verifies, solver, true);
 
     let mut overall = protocol.overall.clone();
     if let Some(ref r) = refinement {
@@ -293,11 +505,20 @@ fn merge_verdict(acc: &mut Verdict, next: &Verdict) {
 }
 
 fn cmd_repair_auto(args: &[String]) -> u8 {
-    let Some(path) = args.first() else {
+    let parsed = match parse_args(args, &[], &[], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if parsed.positionals.len() != 1 {
         eprintln!("usage: concir repair-auto <file.cir>");
         return 2;
+    }
+    let Ok(unit) = load_unit(&parsed.positionals[0]) else {
+        return 2;
     };
-    let Ok(unit) = load_unit(path) else { return 2 };
     let outcome = repair_lock_order(&unit, ExplorationBounds::default());
     println!("{}", serde_json::to_string_pretty(&outcome).unwrap_or_default());
     match outcome {
@@ -307,7 +528,18 @@ fn cmd_repair_auto(args: &[String]) -> u8 {
 }
 
 fn cmd_validate_patch(args: &[String]) -> u8 {
-    let (Some(base_p), Some(cand_p)) = (flag_value(args, "--baseline"), flag_value(args, "--candidate")) else {
+    let parsed = match parse_args(args, &["--baseline", "--candidate"], &["--freeze"], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if !parsed.positionals.is_empty() {
+        eprintln!("unexpected positional argument '{}'", parsed.positionals[0]);
+        return 2;
+    }
+    let (Some(base_p), Some(cand_p)) = (parsed.get("--baseline"), parsed.get("--candidate")) else {
         eprintln!("usage: concir validate-patch --baseline <base.cir> --candidate <cand.cir> [--freeze <task>]");
         return 2;
     };
@@ -316,12 +548,7 @@ fn cmd_validate_patch(args: &[String]) -> u8 {
         eprintln!("failed reading '{cand_p}'");
         return 2;
     };
-    let mut frozen = Vec::new();
-    for w in args.windows(2) {
-        if w[0] == "--freeze" {
-            frozen.push(w[1].clone());
-        }
-    }
+    let frozen = parsed.get_multi("--freeze");
     let mut session = RepairSession::new(base, frozen, ExplorationBounds::default());
     let decision = session.evaluate_candidate(&cand_src);
     println!("{}", serde_json::to_string_pretty(&decision).unwrap_or_default());
@@ -332,23 +559,50 @@ fn cmd_validate_patch(args: &[String]) -> u8 {
 }
 
 fn cmd_diff_requirements(args: &[String]) -> u8 {
-    if args.len() < 2 {
+    let parsed = match parse_args(args, &[], &[], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if parsed.positionals.len() != 2 {
         eprintln!("usage: concir diff-requirements <old.cir> <new.cir>");
         return 2;
     }
-    let Ok(old) = load_unit(&args[0]) else { return 2 };
-    let Ok(new) = load_unit(&args[1]) else { return 2 };
+    let Ok(old) = load_unit(&parsed.positionals[0]) else {
+        return 2;
+    };
+    let Ok(new) = load_unit(&parsed.positionals[1]) else {
+        return 2;
+    };
     let rep = diff_requirements(&old, &new);
     println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
     if rep.preservation_safe { 0 } else { 1 }
 }
 
 fn cmd_codegen(args: &[String]) -> u8 {
-    let (Some(path), Some(out_dir)) = (args.first(), flag_value(args, "--out")) else {
+    let parsed = match parse_args(args, &["--out"], &[], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if parsed.positionals.len() != 1 {
+        eprintln!("usage: concir codegen <file.cir> --out <dir>");
+        return 2;
+    }
+    let Some(out_dir) = parsed.get("--out") else {
         eprintln!("usage: concir codegen <file.cir> --out <dir>");
         return 2;
     };
-    let Ok(unit) = load_unit(path) else { return 2 };
+    let Ok(unit) = load_unit(&parsed.positionals[0]) else {
+        return 2;
+    };
+    if has_dialect_errors(&unit).is_err() {
+        return 2;
+    }
     let Some(design) = unit.designs.first() else {
         eprintln!("no design block found");
         return 2;

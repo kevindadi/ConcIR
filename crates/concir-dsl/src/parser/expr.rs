@@ -37,7 +37,7 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_cmp(&mut self, allow_struct_lit: bool) -> ParseResult<CoreExpr> {
+    pub(super) fn parse_cmp(&mut self, allow_struct_lit: bool) -> ParseResult<CoreExpr> {
         let lhs = self.parse_add(allow_struct_lit)?;
         let op = match self.cur().kind {
             TokenKind::EqEq => BinaryOp::Eq,

@@ -50,7 +50,7 @@ pub fn typecheck_expr(expr: &CoreExpr, env: &dyn TypeEnv) -> Result<Type, String
                 return Ok(expand_named(ty, env));
             }
             if let Some(ty) = env.lookup_enum_variant(name) {
-                return Ok(ty);
+                return Ok(expand_named(ty, env));
             }
             Err(format!("unknown identifier '{name}'"))
         }
@@ -80,7 +80,7 @@ pub fn typecheck_expr(expr: &CoreExpr, env: &dyn TypeEnv) -> Result<Type, String
                 if map.contains_key(k) {
                     return Err(format!("duplicate field '{k}' in struct literal"));
                 }
-                map.insert(k.clone(), typecheck_expr(v, env)?);
+                map.insert(k.clone(), expand_named(typecheck_expr(v, env)?, env));
             }
             if map.is_empty() {
                 return Err("struct literal must declare at least one field".to_string());
@@ -129,7 +129,7 @@ pub fn typecheck_expr(expr: &CoreExpr, env: &dyn TypeEnv) -> Result<Type, String
             }
             match op {
                 BinaryOp::Eq | BinaryOp::Ne => {
-                    if types_compatible(&lt, &rt) {
+                    if join_types(&lt, &rt, env).is_some() {
                         Ok(Type::Bool)
                     } else {
                         Err(format!(
@@ -155,17 +155,14 @@ pub fn typecheck_expr(expr: &CoreExpr, env: &dyn TypeEnv) -> Result<Type, String
             then_br,
             else_br,
         } => {
-            let ct = typecheck_expr(cond, env)?;
+            let ct = expand_named(typecheck_expr(cond, env)?, env);
             if !ct.is_bool() {
                 return Err(format!("if condition must be Bool, got {ct}"));
             }
             let tt = expand_named(typecheck_expr(then_br, env)?, env);
             let et = expand_named(typecheck_expr(else_br, env)?, env);
-            if types_compatible(&tt, &et) {
-                Ok(tt)
-            } else {
-                Err(format!("if branches have incompatible types: {tt} vs {et}"))
-            }
+            join_types(&tt, &et, env)
+                .ok_or_else(|| format!("if branches have incompatible types: {tt} vs {et}"))
         }
         CoreExpr::Builtin { func, args } => typecheck_builtin(*func, args, env),
     }
@@ -213,14 +210,10 @@ fn typecheck_builtin(
             }
         }
         BuiltinFn::Len => {
-            if let Some(name) = arg.as_dotted_or_path_name() {
-                if env.is_known_channel(&name) {
-                    return Ok(Type::Int);
-                }
-                if let Some(Type::Array { .. }) = env.lookup_var(&name) {
-                    return Ok(Type::Int);
-                }
-                return Err(format!("unknown channel or array '{name}' in len(...)"));
+            if let Some(name) = arg.as_dotted_or_path_name()
+                && env.is_known_channel(&name)
+            {
+                return Ok(Type::Int);
             }
             match expand_named(typecheck_expr(arg, env)?, env) {
                 Type::Array { .. } => Ok(Type::Int),
@@ -230,19 +223,53 @@ fn typecheck_builtin(
     }
 }
 
-fn expand_named(ty: Type, env: &dyn TypeEnv) -> Type {
-    match ty {
-        Type::Named(ref name) => env.resolve_type_name(name).unwrap_or(ty),
-        other => other,
+fn expand_named(mut ty: Type, env: &dyn TypeEnv) -> Type {
+    let mut visited = std::collections::HashSet::new();
+    while let Type::Named(ref name) = ty {
+        if !visited.insert(name.clone()) {
+            break;
+        }
+        let Some(next) = env.resolve_type_name(name) else {
+            break;
+        };
+        ty = next;
     }
+    ty
 }
 
-fn types_compatible(lhs: &Type, rhs: &Type) -> bool {
-    if lhs == rhs {
-        return true;
+fn join_types(lhs: &Type, rhs: &Type, env: &dyn TypeEnv) -> Option<Type> {
+    let l = expand_named(lhs.clone(), env);
+    let r = expand_named(rhs.clone(), env);
+    if l == r {
+        return Some(l);
     }
-    if lhs.is_numeric() && rhs.is_numeric() {
-        return true;
+    match (l, r) {
+        (
+            Type::BoundedInt { lo: l1, hi: h1 },
+            Type::BoundedInt { lo: l2, hi: h2 },
+        ) => Some(Type::BoundedInt {
+            lo: l1.min(l2),
+            hi: h1.max(h2),
+        }),
+        (l, r) if l.is_numeric() && r.is_numeric() => Some(Type::Int),
+        (Type::Struct { fields: lf }, Type::Struct { fields: rf }) => {
+            if lf.len() != rf.len() || !lf.keys().all(|k| rf.contains_key(k)) {
+                return None;
+            }
+            let mut joined = std::collections::BTreeMap::new();
+            for (k, lt) in &lf {
+                let rt = &rf[k];
+                joined.insert(k.clone(), join_types(lt, rt, env)?);
+            }
+            Some(Type::Struct { fields: joined })
+        }
+        (Type::Array { elem: le, len: ll }, Type::Array { elem: re, len: rl }) if ll == rl => {
+            let elem = join_types(&le, &re, env)?;
+            Some(Type::Array {
+                elem: Box::new(elem),
+                len: ll,
+            })
+        }
+        _ => None,
     }
-    matches!((lhs, rhs), (Type::Opaque { .. }, _) | (_, Type::Opaque { .. }))
 }

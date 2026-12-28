@@ -333,7 +333,20 @@ pub fn analyze_timed_state_classes(net: &PnModule, max_states: usize) -> TimedAn
     }
 
     let distinct: BTreeSet<Marking> = scg.states.iter().map(|sc| sc.marking.clone()).collect();
-    let deadlocks = find_deadlocks(&scg, |sc| model.net.is_deadlock(&sc.marking));
+    let deadlocks = find_deadlocks(&scg, |sc| {
+        net.places.iter().enumerate().any(|(idx, p)| {
+            matches!(
+                p.role,
+                crate::model::PlaceRole::Control
+                    | crate::model::PlaceRole::Wait
+                    | crate::model::PlaceRole::Reacquire
+            ) && model
+                .net
+                .places
+                .get(idx)
+                .is_some_and(|up| sc.marking.tokens(up.id) > 0)
+        })
+    });
     let approx = degradations.overall_approx();
     let exact_or_ext = matches!(approx, ApproximationKind::Exact | ApproximationKind::Extension);
 
@@ -428,10 +441,58 @@ pub fn run_pn_backend<B: PnBackend>(
     let result = backend.verify(&model, query);
     let witness = resolve_backend_witness(&result, None, &prov);
     let mut degradations = DegradationReport::empty();
-    merge_unipn_degradations(&mut degradations, &result.degradations, Location::Unknown);
+    let mut model_deg = DegradationReport::empty();
+    merge_unipn_degradations(&mut model_deg, &model.degradations, Location::Unknown);
+    let mut res_deg = DegradationReport::empty();
+    merge_unipn_degradations(&mut res_deg, &result.degradations, Location::Unknown);
+    let res_includes_model = res_deg.entries.len() >= model_deg.entries.len()
+        && res_deg.entries[..model_deg.entries.len()] == model_deg.entries[..];
+    if !res_includes_model {
+        degradations.merge(model_deg);
+    }
+    degradations.merge(res_deg);
+    let approx = degradations.overall_approx();
 
     let (raw_verdict, verdict) = match result.verdict {
-        BackendVerdict::Satisfied => ("satisfied", Verdict::Pass),
+        BackendVerdict::Satisfied => {
+            let sound_approx = match query {
+                QuerySpec::DeadlockFreedom => {
+                    matches!(approx, ApproximationKind::Exact | ApproximationKind::Extension)
+                }
+                QuerySpec::PlaceBound { .. } => {
+                    approx.is_sound_for_pass(PropertyPolarity::Safety)
+                }
+                QuerySpec::ReachableMarking { .. } => matches!(
+                    approx,
+                    ApproximationKind::Exact
+                        | ApproximationKind::Extension
+                        | ApproximationKind::UnderApprox
+                ),
+                QuerySpec::Ctl { .. } | QuerySpec::Ltl { .. } | QuerySpec::Raw { .. } => {
+                    matches!(approx, ApproximationKind::Exact | ApproximationKind::Extension)
+                }
+            };
+            let v = if !net.envelope.soundness_boundary.complete {
+                Verdict::unknown(
+                    net.envelope.soundness_boundary.clone(),
+                    "model soundness boundary is incomplete",
+                )
+            } else if !sound_approx {
+                let mut bnd = net.envelope.soundness_boundary.clone();
+                bnd.push_reason(
+                    "unsound_approximation",
+                    format!("{approx:?} cannot soundly establish {query:?}"),
+                    Location::Unknown,
+                );
+                Verdict::unknown(
+                    bnd,
+                    format!("{approx:?} cannot soundly establish satisfied verdict"),
+                )
+            } else {
+                Verdict::Pass
+            };
+            ("satisfied", v)
+        }
         BackendVerdict::Violated => {
             let loc = witness
                 .last()

@@ -142,6 +142,34 @@ impl Location {
         Self::fuse(self, Self::req(req_id))
     }
 
+    /// Collect all `@req` identifiers and optional descriptions present in this location tree.
+    pub fn req_tags(&self) -> Vec<(&str, Option<&str>)> {
+        let mut out = Vec::new();
+        self.collect_req_tags(&mut out);
+        out
+    }
+
+    fn collect_req_tags<'a>(&'a self, out: &mut Vec<(&'a str, Option<&'a str>)>) {
+        match self {
+            Location::ReqTag { req_id, desc } => {
+                if let Some(existing) = out.iter_mut().find(|(id, _)| *id == req_id.as_str()) {
+                    if existing.1.is_none() && desc.is_some() {
+                        existing.1 = desc.as_deref();
+                    }
+                } else {
+                    out.push((req_id.as_str(), desc.as_deref()));
+                }
+            }
+            Location::Named { child, .. } => child.collect_req_tags(out),
+            Location::Fused(children) => {
+                for child in children {
+                    child.collect_req_tags(out);
+                }
+            }
+            Location::Unknown | Location::DslSpan(_) | Location::RustSpan { .. } => {}
+        }
+    }
+
     /// Collect all `@req` identifiers present in this location tree in order.
     pub fn req_ids(&self) -> Vec<&str> {
         let mut out = Vec::new();
@@ -189,7 +217,7 @@ impl Location {
             },
             Location::Named { label, child } => {
                 let stripped = child.strip_spans();
-                if matches!(stripped, Location::Unknown) {
+                if label.is_empty() && matches!(stripped, Location::Unknown) {
                     Location::Unknown
                 } else {
                     Location::Named {

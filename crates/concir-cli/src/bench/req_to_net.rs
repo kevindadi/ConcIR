@@ -106,8 +106,14 @@ fn run_positive_sync(
         .map_err(|e| format!("failed reading '{rel}': {e}"))?;
     let unit = parse_str(&src, FileId(0))
         .map_err(|d| format!("failed parsing '{rel}': {d:?}"))?;
-    let spec = &unit.specs[0];
-    let design = &unit.designs[0];
+    let spec = unit
+        .specs
+        .first()
+        .ok_or_else(|| format!("no spec block in '{rel}'"))?;
+    let design = unit
+        .designs
+        .first()
+        .ok_or_else(|| format!("no design block in '{rel}'"))?;
 
     let pn_req = lower_req_to_pn(spec).map_err(|e| format!("lower_req '{rel}': {e:?}"))?;
     let req_graph = explore_pn(&pn_req, bounds);
@@ -263,8 +269,14 @@ fn run_neg_abba_deadlock(
         .map_err(|e| format!("failed reading '{rel}': {e}"))?;
     let unit = parse_str(&src, FileId(0))
         .map_err(|d| format!("failed parsing '{rel}': {d:?}"))?;
-    let spec = &unit.specs[0];
-    let design = &unit.designs[0];
+    let spec = unit
+        .specs
+        .first()
+        .ok_or_else(|| format!("no spec block in '{rel}'"))?;
+    let design = unit
+        .designs
+        .first()
+        .ok_or_else(|| format!("no design block in '{rel}'"))?;
 
     let pn_req = lower_req_to_pn(spec).map_err(|e| format!("lower_req '{rel}': {e:?}"))?;
     let req_graph = explore_pn(&pn_req, bounds);
@@ -274,6 +286,12 @@ fn run_neg_abba_deadlock(
         lower_design_to_pn(design, Some(spec)).map_err(|e| format!("lower_design '{rel}': {e:?}"))?;
     let des_graph = explore_pn(&pn_design, bounds);
     let des_rep = verify_pn_obligations(&pn_design, &des_graph, &design.verifies);
+    let ref_cfg = RefinementConfig {
+        alphabet_filter: AlphabetFilter::MilestoneOnly,
+        gluing_rules: pn_design.envelope.gluing.clone(),
+        ..RefinementConfig::default()
+    };
+    let ref_rep = check_pn_refinement(&pn_req, &pn_design, &ref_cfg, bounds);
 
     let inv = analyze_structural_invariants(&pn_design, 100_000);
     let (model, _) = to_universal_model(&pn_design);
@@ -292,9 +310,10 @@ fn run_neg_abba_deadlock(
         && matches!(des_rep.overall, Verdict::Fail { .. })
         && loop0_fixed;
     let actual = format!(
-        "req={},design={},loop0_fixed={loop0_fixed}",
+        "req={},design={},ref={},loop0_fixed={loop0_fixed}",
         verdict_tag(&req_rep.overall),
-        verdict_tag(&des_rep.overall)
+        verdict_tag(&des_rep.overall),
+        verdict_tag(&ref_rep.verdict)
     );
 
     Ok(ReqToNetEntry {
@@ -316,7 +335,7 @@ fn run_neg_abba_deadlock(
         p_semiflows: inv.p_semiflows.len(),
         t_semiflows: inv.t_semiflows.len(),
         proven_bounds: inv.place_upper_bounds.len(),
-        refinement_verdict: verdict_tag(&des_rep.overall).to_string(),
+        refinement_verdict: verdict_tag(&ref_rep.verdict).to_string(),
         timed_verdict: None,
         loop0_fixed: Some(loop0_fixed),
         codecs,
@@ -336,8 +355,14 @@ fn run_neg_refinement(
         .map_err(|e| format!("failed reading '{rel}': {e}"))?;
     let unit = parse_str(&src, FileId(0))
         .map_err(|d| format!("failed parsing '{rel}': {d:?}"))?;
-    let spec = &unit.specs[0];
-    let design = &unit.designs[0];
+    let spec = unit
+        .specs
+        .first()
+        .ok_or_else(|| format!("no spec block in '{rel}'"))?;
+    let design = unit
+        .designs
+        .first()
+        .ok_or_else(|| format!("no design block in '{rel}'"))?;
 
     let pn_req = lower_req_to_pn(spec).map_err(|e| format!("lower_req '{rel}': {e:?}"))?;
     let pn_design =

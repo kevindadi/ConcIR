@@ -10,28 +10,79 @@ use concir_pn::{
 };
 use concir_repair::{advise_from_json_report, analyze_rust_crate, verify_code_refinement};
 
-use crate::commands::{flag_value, load_unit, parse_solver, verdict_exit};
+use crate::commands::{load_unit, parse_args, parse_solver_opt, verdict_exit};
 
 pub fn cmd_lower(args: &[String]) -> u8 {
-    let Some(path) = args.first() else {
+    let parsed = match parse_args(args, &["--target"], &[], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if parsed.positionals.len() != 1 {
         eprintln!("usage: concir lower <file.cir> [--target req|design|all]");
         return 2;
-    };
+    }
+    let path = &parsed.positionals[0];
+    let target = parsed.get("--target").unwrap_or("all");
+    if !matches!(target, "req" | "design" | "all") {
+        eprintln!("unsupported target '{target}' (expected req|design|all)");
+        return 2;
+    }
     let Ok(unit) = load_unit(path) else { return 2 };
-    let target = flag_value(args, "--target").unwrap_or("all");
+
+    if target == "req" && unit.specs.is_empty() {
+        eprintln!("no spec block in '{path}'");
+        return 2;
+    }
+    if target == "design" && unit.designs.is_empty() {
+        eprintln!("no design block in '{path}'");
+        return 2;
+    }
+    if target == "all" && unit.specs.is_empty() && unit.designs.is_empty() {
+        eprintln!("no spec or design block in '{path}'");
+        return 2;
+    }
 
     let pn_req = if target == "req" || target == "all" {
-        unit.specs.first().and_then(|s| lower_req_to_pn(s).ok())
+        if let Some(s) = unit.specs.first() {
+            match lower_req_to_pn(s) {
+                Ok(n) => Some(n),
+                Err(diags) => {
+                    println!("{}", serde_json::to_string_pretty(&diags).unwrap_or_default());
+                    return 2;
+                }
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
+
     let (pn_design, cs) = if target == "design" || target == "all" {
         if let Some(d) = unit.designs.first() {
-            let refined = d.refines.as_ref().and_then(|p| unit.find_spec(p));
-            (
-                lower_design_to_pn(d, refined).ok(),
-                Some(extract_design_cs(d)),
-            )
+            let refined = if let Some(ref p) = d.refines {
+                let Some(spec) = unit.find_spec(p) else {
+                    eprintln!(
+                        "design '{}' refines unresolved spec '{}'",
+                        d.name,
+                        p.join("::")
+                    );
+                    return 2;
+                };
+                Some(spec)
+            } else {
+                None
+            };
+            match lower_design_to_pn(d, refined) {
+                Ok(n) => (Some(n), Some(extract_design_cs(d))),
+                Err(diags) => {
+                    println!("{}", serde_json::to_string_pretty(&diags).unwrap_or_default());
+                    return 2;
+                }
+            }
         } else {
             (None, None)
         }
@@ -53,10 +104,27 @@ pub fn cmd_lower(args: &[String]) -> u8 {
 }
 
 pub fn cmd_advise(args: &[String]) -> u8 {
-    let (Some(report_path), Some(base_path)) = (args.first(), flag_value(args, "--baseline")) else {
+    let parsed = match parse_args(args, &["--baseline", "--format"], &[], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if parsed.positionals.len() != 1 {
+        eprintln!("usage: concir advise <report.json> --baseline <base.cir> [--format json|markdown]");
+        return 2;
+    }
+    let Some(base_path) = parsed.get("--baseline") else {
         eprintln!("usage: concir advise <report.json> --baseline <base.cir> [--format json|markdown]");
         return 2;
     };
+    let format = parsed.get("--format").unwrap_or("json");
+    if !matches!(format, "json" | "markdown") {
+        eprintln!("unsupported format '{format}' (expected json|markdown)");
+        return 2;
+    }
+    let report_path = &parsed.positionals[0];
     let Ok(base) = load_unit(base_path) else {
         return 2;
     };
@@ -68,42 +136,67 @@ pub fn cmd_advise(args: &[String]) -> u8 {
         eprintln!("invalid JSON report '{report_path}'");
         return 2;
     };
-    let advice = advise_from_json_report(&base, &report_val);
-    let format = flag_value(args, "--format").unwrap_or("json");
-    if format == "markdown" {
-        print!("{}", advice.to_prompt_markdown());
-    } else {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&advice).unwrap_or_default()
-        );
+    match advise_from_json_report(&base, &report_val) {
+        Some(advice) => {
+            if format == "markdown" {
+                print!("{}", advice.to_prompt_markdown());
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&advice).unwrap_or_default()
+                );
+            }
+        }
+        None => {
+            if format == "markdown" {
+                println!("No repair needed (verification passed).");
+            } else {
+                println!("null");
+            }
+        }
     }
     0
 }
 
 pub fn cmd_analyze_crate(args: &[String]) -> u8 {
-    let Some(crate_dir) = args.first() else {
+    let parsed = match parse_args(
+        args,
+        &["--contract", "--solver", "--format"],
+        &[],
+        &["--require-init"],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if parsed.positionals.len() != 1 {
         eprintln!("usage: concir analyze-crate <crate_dir> [--contract <verify.cir>] [--require-init] [--solver auto|z3|cvc5] [--format json|sarif]");
         return 2;
-    };
-    let format = flag_value(args, "--format").unwrap_or("json");
+    }
+    let crate_dir = &parsed.positionals[0];
+    let format = parsed.get("--format").unwrap_or("json");
     if !matches!(format, "json" | "sarif") {
         eprintln!("unsupported format '{format}' (expected json|sarif)");
         return 2;
     }
-    let contract = match flag_value(args, "--contract") {
+    let contract_path = parsed.get("--contract");
+    let contract = match contract_path {
         Some(p) => match load_unit(p) {
             Ok(u) => Some(u),
             Err(c) => return c,
         },
         None => None,
     };
-    let require_init = args.iter().any(|a| a == "--require-init");
-    let solver = parse_solver(args);
+    let require_init = parsed.has("--require-init");
+    let Ok(solver) = parse_solver_opt(parsed.get("--solver")) else {
+        return 2;
+    };
     match analyze_rust_crate(Path::new(crate_dir), contract.as_ref(), require_init, solver) {
         Ok(report) => {
             if format == "sarif" {
-                let sarif = crate::sarif::from_code_audit(&report, crate_dir);
+                let sarif = crate::sarif::from_code_audit(&report, crate_dir, contract_path);
                 println!("{}", serde_json::to_string_pretty(&sarif).unwrap_or_default());
             } else {
                 println!(
@@ -121,14 +214,23 @@ pub fn cmd_analyze_crate(args: &[String]) -> u8 {
 }
 
 pub fn cmd_verify_refinement(args: &[String]) -> u8 {
-    let (Some(spec_path), Some(crate_dir)) = (
-        flag_value(args, "--spec"),
-        flag_value(args, "--crate-dir"),
-    ) else {
+    let parsed = match parse_args(args, &["--spec", "--crate-dir", "--solver", "--format"], &[], &[])
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if !parsed.positionals.is_empty() {
+        eprintln!("unexpected positional argument '{}'", parsed.positionals[0]);
+        return 2;
+    }
+    let (Some(spec_path), Some(crate_dir)) = (parsed.get("--spec"), parsed.get("--crate-dir")) else {
         eprintln!("usage: concir verify-refinement --spec <design.cir> --crate-dir <dir> [--solver auto|z3|cvc5] [--format json|sarif]");
         return 2;
     };
-    let format = flag_value(args, "--format").unwrap_or("json");
+    let format = parsed.get("--format").unwrap_or("json");
     if !matches!(format, "json" | "sarif") {
         eprintln!("unsupported format '{format}' (expected json|sarif)");
         return 2;
@@ -136,7 +238,9 @@ pub fn cmd_verify_refinement(args: &[String]) -> u8 {
     let Ok(unit) = load_unit(spec_path) else {
         return 2;
     };
-    let solver = parse_solver(args);
+    let Ok(solver) = parse_solver_opt(parsed.get("--solver")) else {
+        return 2;
+    };
     match verify_code_refinement(&unit, Path::new(crate_dir), solver) {
         Ok(report) => {
             if format == "sarif" {
@@ -158,22 +262,34 @@ pub fn cmd_verify_refinement(args: &[String]) -> u8 {
 }
 
 pub fn cmd_analyze_pn(args: &[String]) -> u8 {
-    let Some(path) = args.first() else {
+    let parsed = match parse_args(args, &["--target", "--mode", "--format"], &[], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if parsed.positionals.len() != 1 {
         eprintln!("usage: concir analyze-pn <file.cir> [--target req|design] [--mode invariants|timed|backend|all] [--format json|sarif]");
         return 2;
-    };
-    let format = flag_value(args, "--format").unwrap_or("json");
+    }
+    let path = &parsed.positionals[0];
+    let format = parsed.get("--format").unwrap_or("json");
     if !matches!(format, "json" | "sarif") {
         eprintln!("unsupported format '{format}' (expected json|sarif)");
         return 2;
     }
-    let Ok(unit) = load_unit(path) else { return 2 };
-    let target = flag_value(args, "--target").unwrap_or("design");
-    let mode = flag_value(args, "--mode").unwrap_or("all");
+    let target = parsed.get("--target").unwrap_or("design");
+    if !matches!(target, "req" | "design") {
+        eprintln!("unsupported target '{target}' (expected req|design)");
+        return 2;
+    }
+    let mode = parsed.get("--mode").unwrap_or("all");
     if !matches!(mode, "invariants" | "timed" | "backend" | "all") {
         eprintln!("unsupported mode '{mode}' (expected invariants|timed|backend|all)");
         return 2;
     }
+    let Ok(unit) = load_unit(path) else { return 2 };
 
     let raw_net = if target == "req" {
         let Some(spec) = unit.specs.first() else {
@@ -186,12 +302,27 @@ pub fn cmd_analyze_pn(args: &[String]) -> u8 {
             eprintln!("no design block in '{path}'");
             return 2;
         };
-        let refined = design.refines.as_ref().and_then(|p| unit.find_spec(p));
+        let refined = if let Some(ref p) = design.refines {
+            let Some(spec) = unit.find_spec(p) else {
+                eprintln!(
+                    "design '{}' refines unresolved spec '{}'",
+                    design.name,
+                    p.join("::")
+                );
+                return 2;
+            };
+            Some(spec)
+        } else {
+            None
+        };
         lower_design_to_pn(design, refined)
     };
-    let Ok(net) = raw_net else {
-        eprintln!("failed lowering to pn");
-        return 2;
+    let net = match raw_net {
+        Ok(n) => n,
+        Err(diags) => {
+            println!("{}", serde_json::to_string_pretty(&diags).unwrap_or_default());
+            return 2;
+        }
     };
 
     let invariants = if matches!(mode, "invariants" | "all") {
@@ -259,18 +390,31 @@ pub fn cmd_analyze_pn(args: &[String]) -> u8 {
 }
 
 pub fn cmd_bench(args: &[String]) -> u8 {
-    let suite_raw = flag_value(args, "--suite").unwrap_or("all");
+    let parsed = match parse_args(args, &["--suite", "--format", "--solver", "--root"], &[], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if !parsed.positionals.is_empty() {
+        eprintln!("unexpected positional argument '{}'", parsed.positionals[0]);
+        return 2;
+    }
+    let suite_raw = parsed.get("--suite").unwrap_or("all");
     let Some(suite) = crate::bench::BenchSuite::parse(suite_raw) else {
         eprintln!("unsupported suite '{suite_raw}' (expected req|code|all)");
         return 2;
     };
-    let format = flag_value(args, "--format").unwrap_or("json");
+    let format = parsed.get("--format").unwrap_or("json");
     if !matches!(format, "json" | "markdown") {
         eprintln!("unsupported format '{format}' (expected json|markdown)");
         return 2;
     }
-    let solver = parse_solver(args);
-    let root = flag_value(args, "--root").map(Path::new);
+    let Ok(solver) = parse_solver_opt(parsed.get("--solver")) else {
+        return 2;
+    };
+    let root = parsed.get("--root").map(Path::new);
     match crate::bench::run_bench_suite(suite, solver, root) {
         Ok(report) => {
             if format == "markdown" {
@@ -290,7 +434,18 @@ pub fn cmd_bench(args: &[String]) -> u8 {
     }
 }
 
-pub fn cmd_mcp_schema() -> u8 {
+pub fn cmd_mcp_schema(args: &[String]) -> u8 {
+    let parsed = match parse_args(args, &[], &[], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if !parsed.positionals.is_empty() {
+        eprintln!("unexpected positional argument '{}'", parsed.positionals[0]);
+        return 2;
+    }
     let manifest = serde_json::json!({
         "schema": "concir-mcp-manifest/2",
         "binary": "concir",

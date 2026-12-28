@@ -29,9 +29,6 @@ pub fn extract_cs_from_mir(mir_fns: &[MirFn], meta: &SourceMeta, facts: MirFacts
             extract_init_states(mir_fn, meta, &mut initializations);
             continue;
         }
-        if mir_fn.name.contains("::{closure#") {
-            continue;
-        }
         let aliases = resolve_function_aliases(mir_fn, meta);
         extract_sections_in_fn(mir_fn, &aliases, meta, &mut sections);
     }
@@ -44,12 +41,14 @@ pub fn extract_cs_from_mir(mir_fns: &[MirFn], meta: &SourceMeta, facts: MirFacts
 }
 
 fn extract_init_states(mir_fn: &MirFn, meta: &SourceMeta, out: &mut Vec<InitState>) {
-    // Map local -> struct literal fields (`_2 = Guarded_a { balance: const 5_i64 }`).
-    let mut struct_inits: BTreeMap<u32, (String, BTreeMap<String, CoreExpr>, Location)> =
+    // Map local -> struct literal fields (`_2 = Guarded_a { balance: const 5_i64 }`) + completeness.
+    let mut struct_inits: BTreeMap<u32, (String, BTreeMap<String, CoreExpr>, bool, Location)> =
         BTreeMap::new();
-    // Map Mutex/RwLock local -> (inner_struct_name, values, loc).
-    let mut lock_inits: BTreeMap<u32, (String, BTreeMap<String, CoreExpr>, Location)> =
+    // Map Mutex/RwLock local -> (inner_struct_name, values, complete, loc).
+    let mut lock_inits: BTreeMap<u32, (String, BTreeMap<String, CoreExpr>, bool, Location)> =
         BTreeMap::new();
+    let mut local_env: BTreeMap<u32, CoreExpr> = BTreeMap::new();
+    let mut shared_emitted = false;
 
     for bb in mir_fn.blocks.values() {
         if bb.is_cleanup {
@@ -58,35 +57,54 @@ fn extract_init_states(mir_fn: &MirFn, meta: &SourceMeta, out: &mut Vec<InitStat
         for stmt in &bb.stmts {
             if let MirStmt::Assign { lhs, rhs, loc } = stmt
                 && let Some(dst) = parse_local_id(lhs)
-                && let Some((sname, fields)) = parse_struct_aggregate(rhs)
             {
-                if sname == "Shared" {
-                    // Match `Shared { acct_a: move _1, ... }` to emit exact lock names.
-                    for (field_name, field_expr) in fields {
-                        if let Some(src_id) = extract_single_local_from_expr(&field_expr)
-                            && let Some((_, vals, iloc)) = lock_inits.remove(&src_id)
-                        {
-                            let mut qualified = BTreeMap::new();
-                            for (k, v) in vals {
-                                qualified.insert(format!("{field_name}.{k}"), v);
+                if let Some(src) = parse_local_id(rhs) {
+                    if let Some(v) = struct_inits.get(&src).cloned() {
+                        struct_inits.insert(dst, v);
+                    }
+                    if let Some(v) = lock_inits.get(&src).cloned() {
+                        lock_inits.insert(dst, v);
+                    }
+                }
+                if let Some((sname, fields)) = parse_struct_aggregate(rhs) {
+                    if sname == "Shared" {
+                        shared_emitted = true;
+                        for (field_name, field_expr) in fields {
+                            if let Some(src_id) = extract_single_local_from_expr(&field_expr)
+                                && let Some((_, vals, complete, iloc)) = lock_inits.remove(&src_id)
+                            {
+                                let mut qualified = BTreeMap::new();
+                                for (k, v) in vals {
+                                    qualified.insert(format!("{field_name}.{k}"), v);
+                                }
+                                out.push(InitState {
+                                    function: mir_fn.name.clone(),
+                                    lock: field_name,
+                                    values: qualified,
+                                    complete,
+                                    loc: iloc,
+                                });
                             }
-                            out.push(InitState {
-                                function: mir_fn.name.clone(),
-                                lock: field_name,
-                                values: qualified,
-                                complete: true,
-                                loc: iloc,
-                            });
                         }
-                    }
-                } else {
-                    let mut expr_map = BTreeMap::new();
-                    for (k, v) in fields {
-                        if let Some(e) = parse_mir_rvalue(&v, &BTreeMap::new()) {
-                            expr_map.insert(k, e);
+                    } else {
+                        let mut expr_map = BTreeMap::new();
+                        for (k, v) in &fields {
+                            if let Some(e) = parse_mir_rvalue(v, &local_env) {
+                                expr_map.insert(k.clone(), e);
+                            }
                         }
+                        let complete = if let Some(sfields) = meta.structs.get(&sname) {
+                            sfields
+                                .iter()
+                                .filter(|f| mir_type_to_cir(&f.ty).is_some())
+                                .all(|f| expr_map.contains_key(&f.name))
+                        } else {
+                            fields.len() == expr_map.len()
+                        };
+                        struct_inits.insert(dst, (sname, expr_map, complete, loc.clone()));
                     }
-                    struct_inits.insert(dst, (sname, expr_map, loc.clone()));
+                } else if let Some(e) = parse_mir_rvalue(rhs, &local_env) {
+                    local_env.insert(dst, e);
                 }
             }
         }
@@ -97,33 +115,47 @@ fn extract_init_states(mir_fn: &MirFn, meta: &SourceMeta, out: &mut Vec<InitStat
             loc,
             ..
         } = &bb.terminator
-            && ((func.contains("Mutex") || func.contains("RwLock")) && func.contains("::new"))
             && let Some(dst) = parse_local_id(dest_s)
-            && let Some(arg0) = args.first().and_then(|a| parse_local_id(a))
-            && let Some((sname, vals, _)) = struct_inits.get(&arg0).cloned()
         {
-            lock_inits.insert(dst, (sname, vals, loc.clone()));
+            if (func.contains("Mutex") || func.contains("RwLock"))
+                && func.contains("::new")
+                && let Some(arg0) = args.first().and_then(|a| parse_local_id(a))
+                && let Some((sname, vals, complete, _)) = struct_inits.get(&arg0).cloned()
+            {
+                lock_inits.insert(dst, (sname, vals, complete, loc.clone()));
+            } else if func.contains("Arc")
+                && func.contains("::new")
+                && let Some(arg0) = args.first().and_then(|a| parse_local_id(a))
+            {
+                if let Some(v) = struct_inits.get(&arg0).cloned() {
+                    struct_inits.insert(dst, v);
+                }
+                if let Some(v) = lock_inits.get(&arg0).cloned() {
+                    lock_inits.insert(dst, v);
+                }
+            }
         }
     }
 
     // Fallback for standalone Track A constructors returning `Mutex<T>` / `RwLock<T>` directly.
-    for (_, (sname, vals, loc)) in lock_inits {
-        let lock_name = sname
-            .strip_prefix("Guarded_")
-            .unwrap_or(&sname)
-            .to_ascii_lowercase();
-        let mut qualified = BTreeMap::new();
-        for (k, v) in vals {
-            qualified.insert(format!("{lock_name}.{k}"), v);
+    if !shared_emitted {
+        for (_, (sname, vals, complete, loc)) in lock_inits {
+            let lock_name = sname
+                .strip_prefix("Guarded_")
+                .unwrap_or(&sname)
+                .to_ascii_lowercase();
+            let mut qualified = BTreeMap::new();
+            for (k, v) in vals {
+                qualified.insert(format!("{lock_name}.{k}"), v);
+            }
+            out.push(InitState {
+                function: mir_fn.name.clone(),
+                lock: lock_name,
+                values: qualified,
+                complete,
+                loc,
+            });
         }
-        let _ = meta;
-        out.push(InitState {
-            function: mir_fn.name.clone(),
-            lock: lock_name,
-            values: qualified,
-            complete: true,
-            loc,
-        });
     }
 }
 
@@ -164,9 +196,9 @@ fn extract_sections_in_fn(
             continue;
         }
         let mut locks = vec![res_a.clone()];
-        let mut start_bb = entry_bb;
+        let start_bb = entry_bb;
 
-        // Absorb immediately nested write-lock acquisitions.
+        // Absorb immediately nested write-lock acquisitions without skipping earlier code.
         let mut cur = start_bb;
         let mut guard_hops = 0;
         while guard_hops < 8 {
@@ -187,16 +219,20 @@ fn extract_sections_in_fn(
                     locks.push(next_res.clone());
                 }
                 skip_entries.insert(*next_entry);
-                start_bb = *next_entry;
                 cur = *next_entry;
                 continue;
             }
             if let MirTerm::Call {
-                target: Some(t), ..
+                func,
+                target: Some(t),
+                ..
             } = &bb.terminator
             {
-                cur = *t;
-                continue;
+                if is_lock_absorption_plumbing(func) {
+                    cur = *t;
+                    continue;
+                }
+                break;
             }
             break;
         }
@@ -225,9 +261,22 @@ fn extract_sections_in_fn(
             aliases,
             meta,
             locks: locks.clone(),
+            inputs: inputs.clone(),
             blocks: Vec::new(),
+            complete: true,
+            sym_seq: 0,
         };
         let mut local_env: BTreeMap<u32, CoreExpr> = BTreeMap::new();
+        for (id, ty) in &mir_fn.params {
+            if mir_type_to_cir(ty).is_some() {
+                let pname = mir_fn
+                    .debug_names
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("_arg_{id}"));
+                local_env.insert(*id, CoreExpr::Ident(pname));
+            }
+        }
         let mut field_post: BTreeMap<String, CoreExpr> = BTreeMap::new();
         let mut overflow_conds: BTreeMap<u32, CoreExpr> = BTreeMap::new();
         let mut err_discrs: BTreeSet<u32> = BTreeSet::new();
@@ -254,10 +303,31 @@ fn extract_sections_in_fn(
             locks,
             inputs,
             blocks: builder.blocks,
-            complete: true,
+            complete: builder.complete,
             loc: loc_a.clone(),
         });
     }
+}
+
+fn is_lock_absorption_plumbing(func: &str) -> bool {
+    if func.contains("mem::drop")
+        || func.contains("Condvar::wait")
+        || func.contains("FromResidual")
+    {
+        return false;
+    }
+    func.contains("Deref>::deref")
+        || func.contains("DerefMut>::deref_mut")
+        || func.contains("::unwrap")
+        || func.contains("::expect")
+        || func.contains("Try>::branch")
+        || func.contains("PoisonError::into_inner")
+        || func.contains("Mutex") && (func.contains("::lock") || func.contains("::try_lock"))
+        || func.contains("RwLock")
+            && (func.contains("::read")
+                || func.contains("::write")
+                || func.contains("::try_read")
+                || func.contains("::try_write"))
 }
 
 struct CsBuilder<'a> {
@@ -265,10 +335,18 @@ struct CsBuilder<'a> {
     aliases: &'a FunctionAliases,
     meta: &'a SourceMeta,
     locks: Vec<String>,
+    inputs: BTreeMap<String, Type>,
     blocks: Vec<CsBlock>,
+    complete: bool,
+    sym_seq: usize,
 }
 
 impl CsBuilder<'_> {
+    fn fresh_sym(&mut self, prefix: &str) -> String {
+        let id = self.sym_seq;
+        self.sym_seq += 1;
+        format!("{prefix}_{id}")
+    }
     #[allow(clippy::too_many_arguments)]
     fn walk(
         &mut self,
@@ -290,12 +368,21 @@ impl CsBuilder<'_> {
         let mut bindings = Vec::new();
         for stmt in &bb.stmts {
             if let MirStmt::Assign { lhs, rhs, .. } = stmt {
+                let aliases = self.aliases;
+                let meta = self.meta;
+                let resolve_field = |raw: &str| -> Option<CoreExpr> {
+                    let (res, field) = aliases.resolve_guarded_field(raw, meta)?;
+                    let key = format!("{res}.{field}");
+                    Some(post.get(&key).cloned().unwrap_or_else(|| pre_expr(&key)))
+                };
                 // Guarded field write: `((*_r).idx) = rhs`
                 if let Some((res, field)) = self.aliases.resolve_guarded_field(lhs, self.meta) {
                     let key = format!("{res}.{field}");
-                    if let Some(expr) = parse_mir_rvalue(rhs, env) {
+                    if let Some(expr) = parse_mir_rvalue_with_fields(rhs, env, &resolve_field) {
                         bindings.push((key.clone(), expr.clone()));
                         post.insert(key, expr);
+                    } else if self.inputs.contains_key(&key) {
+                        self.complete = false;
                     }
                     continue;
                 }
@@ -309,42 +396,26 @@ impl CsBuilder<'_> {
                     env.insert(dst, val);
                     continue;
                 }
-                // `AddWithOverflow(a, b)` / `SubWithOverflow(a, b)` -> remember value & no-overflow guard.
-                if let Some((is_add, a, b)) = parse_overflow_op(rhs, env) {
-                    let op = if is_add { BinaryOp::Add } else { BinaryOp::Sub };
+                // `AddWithOverflow`/`SubWithOverflow`/`MulWithOverflow` -> remember value & exact bounds.
+                if let Some((op, a, b)) = parse_overflow_op(rhs, env, &resolve_field) {
                     let res_expr = CoreExpr::Binary {
                         op,
-                        lhs: Box::new(a.clone()),
-                        rhs: Box::new(b.clone()),
+                        lhs: Box::new(a),
+                        rhs: Box::new(b),
                     };
-                    let no_ovf = if is_add {
-                        CoreExpr::Binary {
-                            op: BinaryOp::And,
-                            lhs: Box::new(CoreExpr::Binary {
-                                op: BinaryOp::Le,
-                                lhs: Box::new(res_expr.clone()),
-                                rhs: Box::new(CoreExpr::Lit(Literal::Int(i128::from(i64::MAX)))),
-                            }),
-                            rhs: Box::new(CoreExpr::Binary {
-                                op: BinaryOp::Ge,
-                                lhs: Box::new(res_expr.clone()),
-                                rhs: Box::new(CoreExpr::Lit(Literal::Int(i128::from(i64::MIN)))),
-                            }),
-                        }
-                    } else {
-                        CoreExpr::Binary {
-                            op: BinaryOp::And,
-                            lhs: Box::new(CoreExpr::Binary {
-                                op: BinaryOp::Ge,
-                                lhs: Box::new(res_expr.clone()),
-                                rhs: Box::new(CoreExpr::Lit(Literal::Int(i128::from(i64::MIN)))),
-                            }),
-                            rhs: Box::new(CoreExpr::Binary {
-                                op: BinaryOp::Le,
-                                lhs: Box::new(res_expr.clone()),
-                                rhs: Box::new(CoreExpr::Lit(Literal::Int(i128::from(i64::MAX)))),
-                            }),
-                        }
+                    let (lo, hi) = overflow_bounds_for_local(self.mir_fn, dst);
+                    let no_ovf = CoreExpr::Binary {
+                        op: BinaryOp::And,
+                        lhs: Box::new(CoreExpr::Binary {
+                            op: BinaryOp::Ge,
+                            lhs: Box::new(res_expr.clone()),
+                            rhs: Box::new(CoreExpr::Lit(Literal::Int(i128::from(lo)))),
+                        }),
+                        rhs: Box::new(CoreExpr::Binary {
+                            op: BinaryOp::Le,
+                            lhs: Box::new(res_expr.clone()),
+                            rhs: Box::new(CoreExpr::Lit(Literal::Int(i128::from(hi)))),
+                        }),
                     };
                     env.insert(dst, res_expr);
                     overflow_conds.insert(dst, no_ovf);
@@ -361,7 +432,7 @@ impl CsBuilder<'_> {
                     err_discrs.insert(dst);
                     continue;
                 }
-                if let Some(expr) = parse_mir_rvalue(rhs, env) {
+                if let Some(expr) = parse_mir_rvalue_with_fields(rhs, env, &resolve_field) {
                     env.insert(dst, expr);
                 }
             }
@@ -372,27 +443,41 @@ impl CsBuilder<'_> {
                 let next = self.walk(*target, env, post, overflow_conds, err_discrs, visited, fallback_loc);
                 self.push_block(bindings, CsTerminator::Goto { target: next })
             }
-            MirTerm::Drop { place, loc, .. } => {
-                let kind = if parse_local_id(place)
+            MirTerm::Drop {
+                place,
+                target,
+                loc,
+                ..
+            } => {
+                let drops_held_guard = parse_local_id(place)
                     .and_then(|id| self.aliases.guard_locals.get(&id))
-                    .is_some_and(|g| self.locks.contains(&g.resource))
-                {
-                    if bb.is_cleanup {
+                    .is_some_and(|g| !g.is_chan_rx && self.locks.contains(&g.resource));
+                if drops_held_guard || target.is_none() {
+                    let kind = if bb.is_cleanup {
                         ExitKind::UnwindExit
                     } else {
                         ExitKind::Normal
-                    }
+                    };
+                    self.push_block(
+                        bindings,
+                        CsTerminator::Exit(CsExit {
+                            kind,
+                            post: post.clone(),
+                            loc: loc.clone(),
+                        }),
+                    )
                 } else {
-                    ExitKind::Normal
-                };
-                self.push_block(
-                    bindings,
-                    CsTerminator::Exit(CsExit {
-                        kind,
-                        post: post.clone(),
-                        loc: loc.clone(),
-                    }),
-                )
+                    let next = self.walk(
+                        target.unwrap(),
+                        env,
+                        post,
+                        overflow_conds,
+                        err_discrs,
+                        visited,
+                        loc,
+                    );
+                    self.push_block(bindings, CsTerminator::Goto { target: next })
+                }
             }
             MirTerm::Return { loc } => self.push_block(
                 bindings,
@@ -409,8 +494,8 @@ impl CsBuilder<'_> {
                 loc,
                 ..
             } => {
-                // Constant `assert(false, ...)` always unwinds immediately.
-                if cond == "const false" || (!*expected && cond == "const true") {
+                // Constant failing assertion always unwinds immediately.
+                if (*expected && cond == "const false") || (!*expected && cond == "const true") {
                     self.push_block(
                         bindings,
                         CsTerminator::Exit(CsExit {
@@ -420,7 +505,17 @@ impl CsBuilder<'_> {
                         }),
                     )
                 } else {
-                    let ok_cond = parse_assert_cond(cond, *expected, env, overflow_conds);
+                    let ok_cond = {
+                        let aliases = self.aliases;
+                        let meta = self.meta;
+                        let post_ref = &*post;
+                        let resolve_field = |raw: &str| -> Option<CoreExpr> {
+                            let (res, field) = aliases.resolve_guarded_field(raw, meta)?;
+                            let key = format!("{res}.{field}");
+                            Some(post_ref.get(&key).cloned().unwrap_or_else(|| pre_expr(&key)))
+                        };
+                        parse_assert_cond(cond, *expected, env, overflow_conds, &resolve_field)
+                    };
                     let cur_id = self.push_block(bindings, CsTerminator::Goto { target: 0 });
                     let then_bb = self.walk(
                         *target,
@@ -432,16 +527,13 @@ impl CsBuilder<'_> {
                         loc,
                     );
                     let unwind_bb = self.emit_exit(ExitKind::UnwindExit, post.clone(), loc.clone());
-                    if let Some(c) = ok_cond {
-                        self.blocks[cur_id as usize].terminator = CsTerminator::Branch {
-                            cond: c,
-                            then_bb,
-                            else_bb: unwind_bb,
-                        };
-                    } else {
-                        self.blocks[cur_id as usize].terminator =
-                            CsTerminator::Goto { target: then_bb };
-                    }
+                    let branch_cond =
+                        ok_cond.unwrap_or_else(|| CoreExpr::Ident(self.fresh_sym("__assert_ok")));
+                    self.blocks[cur_id as usize].terminator = CsTerminator::Branch {
+                        cond: branch_cond,
+                        then_bb,
+                        else_bb: unwind_bb,
+                    };
                     cur_id
                 }
             }
@@ -469,8 +561,7 @@ impl CsBuilder<'_> {
                             &mut visited.clone(),
                             loc,
                         );
-                        // Non-deterministic choice between Ok and Err exit paths.
-                        let sym_cond = CoreExpr::Ident("__try_ok".into());
+                        let sym_cond = CoreExpr::Ident(self.fresh_sym("__try_ok"));
                         self.blocks[cur_id as usize].terminator = CsTerminator::Branch {
                             cond: sym_cond,
                             then_bb: ok_bb,
@@ -481,45 +572,138 @@ impl CsBuilder<'_> {
                             CsTerminator::Goto { target: err_bb };
                     }
                     cur_id
-                } else if let Some(cond_expr) = parse_mir_rvalue(discr, env)
-                    && let Some((_, false_bb)) = targets.iter().find(|(v, _)| *v == 0)
-                {
-                    let cur_id = self.push_block(bindings, CsTerminator::Goto { target: 0 });
-                    let then_bb = self.walk(
-                        *otherwise,
-                        &mut env.clone(),
-                        &mut post.clone(),
-                        &mut overflow_conds.clone(),
-                        &mut err_discrs.clone(),
-                        &mut visited.clone(),
-                        loc,
-                    );
-                    let else_bb = self.walk(
-                        *false_bb,
-                        &mut env.clone(),
-                        &mut post.clone(),
-                        &mut overflow_conds.clone(),
-                        &mut err_discrs.clone(),
-                        &mut visited.clone(),
-                        loc,
-                    );
-                    self.blocks[cur_id as usize].terminator = CsTerminator::Branch {
-                        cond: cond_expr,
-                        then_bb,
-                        else_bb,
-                    };
-                    cur_id
                 } else {
-                    let next = self.walk(
-                        *otherwise,
-                        env,
-                        post,
-                        overflow_conds,
-                        err_discrs,
-                        visited,
-                        loc,
+                    let is_bool = parse_local_id(discr)
+                        .and_then(|id| self.mir_fn.locals.get(&id))
+                        .is_some_and(|ty| ty.trim() == "bool");
+                    let cond_expr = {
+                        let aliases = self.aliases;
+                        let meta = self.meta;
+                        let post_ref = &*post;
+                        let resolve_field = |raw: &str| -> Option<CoreExpr> {
+                            let (res, field) = aliases.resolve_guarded_field(raw, meta)?;
+                            let key = format!("{res}.{field}");
+                            Some(post_ref.get(&key).cloned().unwrap_or_else(|| pre_expr(&key)))
+                        };
+                        parse_mir_rvalue_with_fields(discr, env, &resolve_field)
+                    };
+                    let cur_id = self.push_block(bindings, CsTerminator::Goto { target: 0 });
+                    let live_arms: Vec<(u128, u32)> = targets
+                        .iter()
+                        .copied()
+                        .filter(|(_, tb)| {
+                            !matches!(
+                                self.mir_fn.blocks.get(tb).map(|b| &b.terminator),
+                                Some(MirTerm::Unreachable)
+                            )
+                        })
+                        .collect();
+                    let ow_live = !matches!(
+                        self.mir_fn.blocks.get(otherwise).map(|b| &b.terminator),
+                        Some(MirTerm::Unreachable)
                     );
-                    self.push_block(bindings, CsTerminator::Goto { target: next })
+
+                    let first_next = if is_bool
+                        && let Some(ref c) = cond_expr
+                        && live_arms.len() == 1
+                        && live_arms[0].0 == 0
+                        && ow_live
+                    {
+                        let then_bb = self.walk(
+                            *otherwise,
+                            &mut env.clone(),
+                            &mut post.clone(),
+                            &mut overflow_conds.clone(),
+                            &mut err_discrs.clone(),
+                            &mut visited.clone(),
+                            loc,
+                        );
+                        let else_bb = self.walk(
+                            live_arms[0].1,
+                            &mut env.clone(),
+                            &mut post.clone(),
+                            &mut overflow_conds.clone(),
+                            &mut err_discrs.clone(),
+                            &mut visited.clone(),
+                            loc,
+                        );
+                        self.blocks[cur_id as usize].terminator = CsTerminator::Branch {
+                            cond: c.clone(),
+                            then_bb,
+                            else_bb,
+                        };
+                        return {
+                            visited.remove(&bid);
+                            cur_id
+                        };
+                    } else {
+                        let mut acc = if ow_live || live_arms.is_empty() {
+                            self.walk(
+                                *otherwise,
+                                &mut env.clone(),
+                                &mut post.clone(),
+                                &mut overflow_conds.clone(),
+                                &mut err_discrs.clone(),
+                                &mut visited.clone(),
+                                loc,
+                            )
+                        } else {
+                            let (_, last_b) = live_arms[live_arms.len() - 1];
+                            self.walk(
+                                last_b,
+                                &mut env.clone(),
+                                &mut post.clone(),
+                                &mut overflow_conds.clone(),
+                                &mut err_discrs.clone(),
+                                &mut visited.clone(),
+                                loc,
+                            )
+                        };
+                        let stop = if ow_live || live_arms.is_empty() {
+                            live_arms.len()
+                        } else {
+                            live_arms.len() - 1
+                        };
+                        for &(val, tb) in live_arms[..stop].iter().rev() {
+                            let arm_bb = self.walk(
+                                tb,
+                                &mut env.clone(),
+                                &mut post.clone(),
+                                &mut overflow_conds.clone(),
+                                &mut err_discrs.clone(),
+                                &mut visited.clone(),
+                                loc,
+                            );
+                            let br_cond = match (&cond_expr, is_bool) {
+                                (Some(c), true) if val == 0 => CoreExpr::Unary {
+                                    op: UnaryOp::Not,
+                                    operand: Box::new(c.clone()),
+                                },
+                                (Some(c), true) => c.clone(),
+                                (Some(c), false) => match i128::try_from(val) {
+                                    Ok(iv) => CoreExpr::Binary {
+                                        op: BinaryOp::Eq,
+                                        lhs: Box::new(c.clone()),
+                                        rhs: Box::new(CoreExpr::Lit(Literal::Int(iv))),
+                                    },
+                                    Err(_) => CoreExpr::Ident(self.fresh_sym("__branch_ok")),
+                                },
+                                (None, _) => CoreExpr::Ident(self.fresh_sym("__branch_ok")),
+                            };
+                            acc = self.push_block(
+                                Vec::new(),
+                                CsTerminator::Branch {
+                                    cond: br_cond,
+                                    then_bb: arm_bb,
+                                    else_bb: acc,
+                                },
+                            );
+                        }
+                        acc
+                    };
+                    self.blocks[cur_id as usize].terminator =
+                        CsTerminator::Goto { target: first_next };
+                    cur_id
                 }
             }
             MirTerm::Call {
@@ -560,7 +744,7 @@ impl CsBuilder<'_> {
                 {
                     err_discrs.insert(d);
                 }
-                if func.contains("Condvar::wait_while") {
+                if func.contains("Condvar::wait") {
                     return self.push_block(
                         bindings,
                         CsTerminator::Exit(CsExit {
@@ -571,7 +755,17 @@ impl CsBuilder<'_> {
                     );
                 }
                 if let Some(d) = dest.as_deref().and_then(parse_local_id)
-                    && let Some(checked_expr) = parse_checked_call(func, args, env)
+                    && let Some(checked_expr) = {
+                        let aliases = self.aliases;
+                        let meta = self.meta;
+                        let post_ref = &*post;
+                        let resolve_field = |raw: &str| -> Option<CoreExpr> {
+                            let (res, field) = aliases.resolve_guarded_field(raw, meta)?;
+                            let key = format!("{res}.{field}");
+                            Some(post_ref.get(&key).cloned().unwrap_or_else(|| pre_expr(&key)))
+                        };
+                        parse_checked_call(func, args, env, &resolve_field)
+                    }
                 {
                     env.insert(d, checked_expr);
                 }
