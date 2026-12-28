@@ -4,10 +4,10 @@ use concir_core::loc::{FileId, Location, Span};
 use concir_core::ty::Type;
 use concir_core::verdict::{ApproximationKind, PropertyPolarity, SoundnessBoundary, Verdict};
 use concir_pn::{
-    analyze_structural_invariants, analyze_timed_state_classes, export_dot, export_external,
-    export_pnml, from_universal_model, import_external, import_pnml, resolve_backend_witness,
-    run_pn_backend, strip_to_pt_profile, to_universal_model, ArcDir, ExternalFormat, PlaceRole,
-    PnModule, PnUpdate, Profile, RwFootprint,
+    analyze_structural_invariants, analyze_timed_state_classes, concir_deadlock_query, export_dot,
+    export_external, export_pnml, from_universal_model, import_external, import_pnml,
+    resolve_backend_witness, run_pn_backend, strip_to_pt_profile, to_universal_model, ArcDir,
+    ExternalFormat, PlaceRole, PnModule, PnUpdate, Profile, RwFootprint,
 };
 use unipn::{BackendResult, BackendTraceStep, BackendVerdict, BuiltinLpnBackend, IdMap, QuerySpec};
 
@@ -249,7 +249,7 @@ fn all_six_external_formats_export_and_import_with_degradations() {
         assert!(!exported.content.is_empty());
         match fmt {
             ExternalFormat::UnipnJson => {
-                assert!(exported.content.contains("\"schema\": \"unipn-model/2\""));
+                assert!(exported.content.contains("\"schema\": \"unipn-model/3\""));
                 assert_eq!(
                     exported.degradations.overall_approx(),
                     ApproximationKind::Exact,
@@ -450,7 +450,7 @@ fn backend_dispatch_and_witness_id_map_resolution() {
     net.add_arc(mtx, t_block, ArcDir::In, 1);
     net.add_arc(end, t_block, ArcDir::Out, 1);
 
-    let res = run_pn_backend(&net, &BuiltinLpnBackend::default(), &QuerySpec::DeadlockFreedom);
+    let res = run_pn_backend(&net, &BuiltinLpnBackend::default(), &concir_deadlock_query(&net));
     assert_eq!(res.raw_verdict, "violated");
     assert!(matches!(res.verdict, Verdict::Fail { .. }));
     assert_eq!(res.witness.len(), 1);
@@ -514,7 +514,7 @@ fn unnotified_wait_sink_is_deadlock_across_explorer_timed_and_backend() {
         "timed analysis must report unnotified Wait sink as deadlock: {timed:?}"
     );
     let timed_backend =
-        run_pn_backend(&net, &BuiltinLpnBackend::default(), &QuerySpec::DeadlockFreedom);
+        run_pn_backend(&net, &BuiltinLpnBackend::default(), &concir_deadlock_query(&net));
     assert_eq!(
         timed_backend.raw_verdict, "unknown",
         "untimed BuiltinLpnBackend must abstain on timed net: {timed_backend:?}"
@@ -522,11 +522,46 @@ fn unnotified_wait_sink_is_deadlock_across_explorer_timed_and_backend() {
     let mut untimed = net.clone();
     untimed.profiles.retain(|p| *p != Profile::Time);
     untimed.transitions[t].time_window = None;
-    let backend =
-        run_pn_backend(&untimed, &BuiltinLpnBackend::default(), &QuerySpec::DeadlockFreedom);
+    let backend = run_pn_backend(
+        &untimed,
+        &BuiltinLpnBackend::default(),
+        &concir_deadlock_query(&untimed),
+    );
     assert_eq!(backend.raw_verdict, "violated");
     assert!(
         matches!(backend.verdict, Verdict::Fail { .. }),
         "BuiltinLpnBackend must report unnotified Wait sink as deadlock: {backend:?}"
     );
+}
+
+#[test]
+fn deadlock_query_exempts_control_end_and_resources_while_raw_deadlock_flags_them() {
+    let loc = Location::DslSpan(Span::new(FileId(5), 1, 1, 1, 12));
+    let mut net = PnModule::new("clean_terminal_net", [Profile::Pt]);
+    let s = net.add_place("start", PlaceRole::Control, None, 1, None, loc.clone());
+    let mtx = net.add_place("mtx", PlaceRole::Mutex, None, 1, Some(1), loc.clone());
+    let end = net.add_place("end", PlaceRole::ControlEnd, None, 0, None, loc.clone());
+    let t_run = net.add_transition(
+        "finish",
+        ActionLabel::FnComplete("run".into()),
+        None,
+        Vec::new(),
+        RwFootprint::default(),
+        loc,
+    );
+    net.add_arc(s, t_run, ArcDir::In, 1);
+    net.add_arc(mtx, t_run, ArcDir::Read, 1);
+    net.add_arc(end, t_run, ArcDir::Out, 1);
+
+    let scoped = run_pn_backend(
+        &net,
+        &BuiltinLpnBackend::default(),
+        &concir_deadlock_query(&net),
+    );
+    assert_eq!(scoped.raw_verdict, "satisfied");
+    assert_eq!(scoped.verdict, Verdict::Pass);
+
+    let raw = run_pn_backend(&net, &BuiltinLpnBackend::default(), &QuerySpec::DeadlockFreedom);
+    assert_eq!(raw.raw_verdict, "violated");
+    assert!(matches!(raw.verdict, Verdict::Fail { .. }));
 }

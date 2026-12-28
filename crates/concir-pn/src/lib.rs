@@ -67,9 +67,10 @@ pub use model::{
     PnTransition, PnUpdate, PnVarDecl, Profile, RwFootprint, UNIPN_IR_SCHEMA,
 };
 pub use operators::{
-    analyze_structural_invariants, analyze_timed_state_classes, resolve_backend_witness,
-    run_pn_backend, PSemiflowReport, ResolvedBackendReport, ResolvedWitnessStep,
-    StructuralInvariantReport, TSemiflowReport, TimedAnalysisReport,
+    analyze_structural_invariants, analyze_timed_state_classes, concir_allowed_terminal_places,
+    concir_deadlock_query, resolve_backend_witness, run_pn_backend, PSemiflowReport,
+    ResolvedBackendReport, ResolvedWitnessStep, StructuralInvariantReport, TSemiflowReport,
+    TimedAnalysisReport,
 };
 pub use refine::{check_pn_refinement, RefinementConfig, RefinementReport, RefinementViolation};
 pub use universal::{
