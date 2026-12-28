@@ -284,3 +284,86 @@ pub fn task_main(shared: Arc<Shared>) {
     }
     assert!(saw_unlock, "notify_all path must pass through unlock(barrier)");
 }
+
+#[test]
+fn mutably_borrowed_bool_local_is_not_constant_folded() {
+    let src = r#"
+#![forbid(unsafe_code)]
+use std::sync::{Arc, Mutex};
+
+pub struct Shared {
+    pub a: Mutex<i64>,
+    pub b: Mutex<i64>,
+}
+
+fn flip(flag: &mut bool) {
+    *flag = false;
+}
+
+// @fn_begin(worker)
+pub fn task_worker(shared: Arc<Shared>) {
+    let mut flag = true;
+    flip(&mut flag);
+    if flag {
+        let _g = shared.a.lock().unwrap();
+    } else {
+        let _g = shared.b.lock().unwrap();
+    }
+}
+// @fn_end(worker)
+"#;
+    let res = extract_source_str("mut_borrow_fold_test", src).expect("extract mut_borrow_fold_test");
+    let net = &res.impl_net;
+    let start_pid = net
+        .places
+        .iter()
+        .find(|p| p.name == "worker::start")
+        .expect("missing worker::start")
+        .id;
+
+    let mut queue = VecDeque::from([start_pid]);
+    let mut visited = BTreeSet::new();
+    let mut saw_lock_a = false;
+    let mut saw_lock_b = false;
+    while let Some(pid) = queue.pop_front() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        for arc in net.arcs.iter().filter(|a| a.place == pid && a.dir == ArcDir::In) {
+            let tr = net
+                .transitions
+                .iter()
+                .find(|t| t.id == arc.transition)
+                .expect("transition must exist");
+            match &tr.label {
+                ActionLabel::Sync { op, resource } if op == "lock" && resource == "a" => {
+                    saw_lock_a = true;
+                }
+                ActionLabel::Sync { op, resource } if op == "lock" && resource == "b" => {
+                    saw_lock_b = true;
+                }
+                _ => {}
+            }
+            for out in net
+                .arcs
+                .iter()
+                .filter(|a| a.transition == tr.id && a.dir == ArcDir::Out)
+            {
+                let place = net
+                    .places
+                    .iter()
+                    .find(|p| p.id == out.place)
+                    .expect("place must exist");
+                if matches!(place.role, PlaceRole::Control | PlaceRole::ControlEnd) {
+                    queue.push_back(place.id);
+                }
+            }
+        }
+    }
+
+    assert!(saw_lock_a, "expected lock(a) branch to remain reachable");
+    assert!(
+        saw_lock_b,
+        "expected lock(b) branch to remain reachable after flip(&mut flag)"
+    );
+}

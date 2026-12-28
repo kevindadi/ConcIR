@@ -81,6 +81,8 @@ pub struct PromptFunction {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires_locks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub milestones: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holes: Vec<PromptHole>,
@@ -160,9 +162,10 @@ pub fn emit_agent_prompt(
     let mut functions = Vec::with_capacity(design.functions.len());
     for func in &design.functions {
         let mut collector = BlockCollector::default();
+        let mut lock_stack = func.requires_locks.clone();
         match &func.body {
-            FnBody::Block(block) => collector.visit_block(block, &mut Vec::new()),
-            FnBody::Hole(hole) => collector.record_hole(hole, &mut Vec::new()),
+            FnBody::Block(block) => collector.visit_block(block, &mut lock_stack),
+            FnBody::Hole(hole) => collector.record_hole(hole, &mut lock_stack),
         }
         lock_edges.extend(collector.lock_edges);
         functions.push(PromptFunction {
@@ -175,6 +178,7 @@ pub fn emit_agent_prompt(
                 .collect(),
             returns: func.returns.as_ref().map(ToString::to_string),
             requires_locks: func.requires_locks.clone(),
+            sync_actions: collector.sync_actions,
             milestones: collector.milestones,
             holes: collector.holes,
         });
@@ -224,8 +228,21 @@ pub fn write_prompt_artifacts(
     prompt: &AgentImplementationPrompt,
     out: &Path,
 ) -> std::io::Result<Vec<PathBuf>> {
-    let ext = out.extension().and_then(|e| e.to_str());
-    match ext {
+    if out.is_dir() {
+        fs::create_dir_all(out)?;
+        let md_path = out.join("AGENT_PROMPT.md");
+        let json_path = out.join("contract.json");
+        let json = serde_json::to_string_pretty(prompt)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        fs::write(&md_path, &prompt.markdown)?;
+        fs::write(&json_path, format!("{json}\n"))?;
+        return Ok(vec![md_path, json_path]);
+    }
+    let ext = out
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
         Some("md") => {
             if let Some(parent) = out.parent()
                 && !parent.as_os_str().is_empty()
@@ -259,6 +276,19 @@ pub fn write_prompt_artifacts(
     }
 }
 
+fn collect_opaque_notes(path: &str, ty: &Type, out: &mut Vec<String>) {
+    match ty {
+        Type::Opaque { description } => out.push(format!("{path}: {description}")),
+        Type::Struct { fields } => {
+            for (fname, fty) in fields {
+                collect_opaque_notes(&format!("{path}.{fname}"), fty, out);
+            }
+        }
+        Type::Array { elem, .. } => collect_opaque_notes(&format!("{path}[]"), elem, out),
+        _ => {}
+    }
+}
+
 fn summarize_resource(res: &ResourceDecl) -> PromptResource {
     let mut opaque_fields = Vec::new();
     let (kind, detail, is_async) = match &res.kind {
@@ -276,9 +306,7 @@ fn summarize_resource(res: &ResourceDecl) -> PromptResource {
             false,
         ),
         ResourceKind::Channel { elem_ty, capacity } => {
-            if let Type::Opaque { description } = elem_ty {
-                opaque_fields.push(format!("{}: {description}", res.name));
-            }
+            collect_opaque_notes(&res.name, elem_ty, &mut opaque_fields);
             (
                 "channel".to_string(),
                 format!("{elem_ty}[{capacity}]"),
@@ -291,15 +319,11 @@ fn summarize_resource(res: &ResourceDecl) -> PromptResource {
             false,
         ),
         ResourceKind::Atomic { ty, init } => {
-            if let Type::Opaque { description } = ty {
-                opaque_fields.push(format!("{}: {description}", res.name));
-            }
+            collect_opaque_notes(&res.name, ty, &mut opaque_fields);
             ("atomic".to_string(), format!("{ty} = {init}"), false)
         }
         ResourceKind::Var { ty, init } => {
-            if let Type::Opaque { description } = ty {
-                opaque_fields.push(format!("{}: {description}", res.name));
-            }
+            collect_opaque_notes(&res.name, ty, &mut opaque_fields);
             ("var".to_string(), format!("{ty} = {init}"), false)
         }
     };
@@ -318,9 +342,7 @@ fn summarize_fields(
 ) -> String {
     let mut parts = Vec::with_capacity(fields.len());
     for f in fields {
-        if let Type::Opaque { description } = &f.ty {
-            opaque_fields.push(format!("{}: {description}", f.name));
-        }
+        collect_opaque_notes(&f.name, &f.ty, opaque_fields);
         match &f.init {
             Some(init) => parts.push(format!("{}: {} = {init}", f.name, f.ty)),
             None => parts.push(format!("{}: {}", f.name, f.ty)),
@@ -544,9 +566,17 @@ fn build_safety_rules(lock_order: &[PromptLockEdge]) -> Vec<String> {
     rules
 }
 
+fn quote_cli_arg(arg: &str) -> String {
+    if arg.chars().any(char::is_whitespace) {
+        format!("\"{arg}\"")
+    } else {
+        arg.to_string()
+    }
+}
+
 fn build_verification_commands(spec_path: Option<&str>, crate_dir: Option<&str>) -> Vec<String> {
-    let spec = spec_path.unwrap_or("<spec.cir>");
-    let krate = crate_dir.unwrap_or("<crate_dir>");
+    let spec = quote_cli_arg(spec_path.unwrap_or("<spec.cir>"));
+    let krate = quote_cli_arg(crate_dir.unwrap_or("<crate_dir>"));
     vec![
         format!("concir verify-refinement --spec {spec} --crate-dir {krate} --solver auto"),
         format!("concir analyze-crate {krate} --contract {spec} --require-init --solver auto"),
@@ -648,7 +678,12 @@ fn render_prompt_markdown(
         } else {
             format!(" ({})", tags.join(", "))
         };
-        let _ = writeln!(out, "### `task_{}`{suffix}", task.name);
+        let heading = if task.name.starts_with("task_") {
+            task.name.clone()
+        } else {
+            format!("task_{}", task.name)
+        };
+        let _ = writeln!(out, "### `{heading}`{suffix}");
         if !task.sync_actions.is_empty() {
             let _ = writeln!(out, "- Sync actions: `{}`", task.sync_actions.join("`, `"));
         }
@@ -681,6 +716,13 @@ fn render_prompt_markdown(
                     out,
                     "- Requires locks held: `{}`",
                     func.requires_locks.join("`, `")
+                );
+            }
+            if !func.sync_actions.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "- Sync actions: `{}`",
+                    func.sync_actions.join("`, `")
                 );
             }
             if !func.milestones.is_empty() {
