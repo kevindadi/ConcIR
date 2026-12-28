@@ -175,7 +175,11 @@ fn run_track_b_anchor(
         .map_err(|e| format!("failed reading '{rel}': {e}"))?;
     let unit = parse_str(&src, FileId(0))
         .map_err(|d| format!("failed parsing '{rel}': {d:?}"))?;
-    let generated = emit_anchor_crate(&unit.designs[0]);
+    let design = unit
+        .designs
+        .first()
+        .ok_or_else(|| format!("no design block in '{rel}'"))?;
+    let generated = emit_anchor_crate(design);
     let dir = temp_crate_dir(&file.replace('.', "_"))?;
     write_crate_to_dir(&generated, &dir)
         .map_err(|e| format!("failed writing Anchor crate for '{rel}': {e}"))?;
@@ -244,7 +248,11 @@ fn run_defect_o1(root: &Path, solver: SolverKind) -> Result<CodeToNetEntry, Stri
     let src = fs::read_to_string(root.join("examples/account_transfer.cir"))
         .map_err(|e| format!("failed reading account_transfer.cir: {e}"))?;
     let unit = parse_str(&src, FileId(0)).map_err(|d| format!("parse error: {d:?}"))?;
-    let generated = emit_anchor_crate(&unit.designs[0]);
+    let design = unit
+        .designs
+        .first()
+        .ok_or_else(|| "no design block in account_transfer.cir".to_string())?;
+    let generated = emit_anchor_crate(design);
     let dir = temp_crate_dir("defect_o1")?;
     write_crate_to_dir(&generated, &dir).map_err(|e| format!("write error: {e}"))?;
     let lib_rs = fs::read_to_string(dir.join("src/lib.rs"))
@@ -265,7 +273,8 @@ fn run_defect_o1(root: &Path, solver: SolverKind) -> Result<CodeToNetEntry, Stri
     let (model, _) = to_universal_model(&mir.impl_net);
     let codecs = check_all_codecs(&mir.impl_net);
     let adv = rep.advice.as_ref();
-    let matched = !rep.o1_ok
+    let matched = matches!(rep.overall, Verdict::Fail { .. })
+        && !rep.o1_ok
         && adv.is_some_and(|a| {
             a.failure_class == FailureClass::O1Purity
                 && a.target_loop == RepairLoop::Loop1LocalCode
@@ -311,7 +320,11 @@ fn run_defect_o2(root: &Path, solver: SolverKind) -> Result<CodeToNetEntry, Stri
     let src = fs::read_to_string(root.join("examples/task_handoff.cir"))
         .map_err(|e| format!("failed reading task_handoff.cir: {e}"))?;
     let unit = parse_str(&src, FileId(0)).map_err(|d| format!("parse error: {d:?}"))?;
-    let generated = emit_anchor_crate(&unit.designs[0]);
+    let design = unit
+        .designs
+        .first()
+        .ok_or_else(|| "no design block in task_handoff.cir".to_string())?;
+    let generated = emit_anchor_crate(design);
     let dir = temp_crate_dir("defect_o2")?;
     write_crate_to_dir(&generated, &dir).map_err(|e| format!("write error: {e}"))?;
     let lib_rs = fs::read_to_string(dir.join("src/lib.rs"))
@@ -329,7 +342,8 @@ fn run_defect_o2(root: &Path, solver: SolverKind) -> Result<CodeToNetEntry, Stri
     let (model, _) = to_universal_model(&mir.impl_net);
     let codecs = check_all_codecs(&mir.impl_net);
     let adv = rep.advice.as_ref();
-    let matched = !matches!(rep.refinement.verdict, Verdict::Pass)
+    let matched = matches!(rep.overall, Verdict::Fail { .. })
+        && matches!(rep.refinement.verdict, Verdict::Fail { .. })
         && adv.is_some_and(|a| a.target_loop == RepairLoop::Loop2DesignEscalation);
     let actual = adv.map_or_else(
         || verdict_tag(&rep.overall).to_string(),
@@ -412,7 +426,7 @@ fn run_track_a_case(
         let bnd_ok = if matches!(expected_class, Some(FailureClass::SoundnessBoundaryIncomplete)) {
             !rep.soundness_boundary.complete && matches!(rep.overall, Verdict::Unknown { .. })
         } else {
-            true
+            matches!(rep.overall, Verdict::Fail { .. })
         };
         class_ok && loop_ok && bnd_ok
     };
