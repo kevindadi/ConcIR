@@ -11,7 +11,19 @@ For full architecture and developer documentation, see the two canonical docs in
 
 ## Integration Surface in ConcIR
 
-- **Bidirectional bridge** (`crates/concir-pn/src/universal.rs`): `to_universal_model` / `from_universal_model` over `UniversalSchema` (`UniversalPlaceExt`, `UniversalTransitionExt`, `BoundedCapacity`), preserving `Broadcast` arcs, roles, `ActionLabel`, closed `time_window`, `DataStoreSpec` (`DataVal`, including `Unit`), `Marking<TokenInit>`, `ProfileFlag::Parametric`, and explicit `DegradationReport` tracking.
+- **Domain-owned schemas & lifting** (`crates/concir-pn/src/schema.rs`, `universal.rs`):
+  - `ConcirNetSchema` (declared via `define_net_schema!`) keeps all ConcIR place roles, `ActionLabel`s, `Location`s, `CoreExpr` guards, and `PnUpdate`s strictly inside `concir-pn`.
+  - `ConcirTimedSchema` projects ConcIR nets directly onto pure dense-time DBM execution without going through `UniversalModel`.
+  - `LiftToUniversal<ConcirNetSchema>` (`ConcirLifter`) lifts `ConcirNet` into `UniversalModel` (including structured `BoolExpr` guards and `VarUpdate` maps via `lift_core_expr` / `lift_core_bool_expr` / `lift_core_updates` while retaining `guard_expr` and `concir.updates` metadata for lossless `unipn-model/3` round-trips).
+  - `to_universal_model` delegates to `ConcirNet::to_universal_model`; `from_universal_model` reconstructs `PnModule` with explicit `DegradationReport` entries.
+- **Generic graphs, temporal checkers & `BeforeCompletion`** (`crates/concir-pn/src/explore.rs`, `verify.rs`):
+  - `ExploredGraph` implements `StateGraph` (including sorted/deduplicated `truncated_states`) and `BidirStateGraph`.
+  - `PnAtomEvaluator` implements `AtomEvaluator<CoreExpr>` and `ActionAtomEvaluator`.
+  - `verify_pn_obligations_with` accepts pluggable `CtlChecker`, `LtlChecker`, and `PastLtlChecker` implementations; `BeforeCompletion` runs over `BuiltinPastLtlChecker` (soundly returning `Unknown` for `per_invocation`), and counterexample `LassoTrace`s decode into `WitnessStep`s with source `Location`s.
+- **Observable execution, POR & structural reduction** (`crates/concir-pn/src/schema.rs`):
+  - `ConcirTransitionSystem` implements `TransitionSystem` and `ObservableTransitionSystem<Event = ConcirStepEvent>` (`EvalFault` / `DomainOverflow`).
+  - `explore_pn_with_por` composes `StructuralArcIndependence`, `DataVarIndependence` (with struct-root normalization), and `ConcirBuiltinIndependence` (`emitted`, `held`, `len`, `done`) over `PorExplorer`.
+  - `reduce_concir_net` applies `NetReductionPipeline<ConcirNetSchema>` with `DuplicateSilentNetTransitionRule` and `concir_preserved_set`.
 - **External & native codecs**: `export_external` / `import_external` dispatching to `unipn`'s lossless `unipn-json` (`unipn-model/3`) codec plus six zero-dependency external codecs (`pnml`, `tina`, `lola`, `romeo`, `tapaal`, `oris`) with `IdMap -> Location` witness provenance.
-- **Layered operators** (`crates/concir-pn/src/operators.rs`): Farkas P-/T-semiflow invariants (`analyze_structural_invariants`), dense-time DBM state-class graphs via `to_timed_skeleton()` and `initial_count_marking()` (`analyze_timed_state_classes`), `PnBackend` execution (`run_pn_backend`), and domain-side terminal-place scoping (`concir_allowed_terminal_places` / `concir_deadlock_query` emitting `QuerySpec::DeadlockFreedomOutside` while keeping `unipn` domain-agnostic).
+- **Layered operators** (`crates/concir-pn/src/operators.rs`): Farkas P-/T-semiflow invariants (`analyze_structural_invariants`), direct pure timed DBM state-class graphs on `ConcirTimedSchema` (`analyze_timed_state_classes`), joint dense-time + data/higher-order state-class graphs on `TimedHigherOrderSpace` (`analyze_timed_higher_order`), `PnBackend` execution (`run_pn_backend`), and domain-side terminal-place scoping (`concir_allowed_terminal_places` / `concir_deadlock_query` emitting `QuerySpec::DeadlockFreedomOutside` while keeping `unipn` domain-agnostic). Both timed analyzers preserve reachability, deadlocks, and linear-time safety / LTL-X only — never branching-time CTL.
 - **CLI, SARIF 2.1.0 & Benchmarks**: `concir export-pn`, `concir analyze-pn`, SARIF 2.1.0 output (`--format sarif` with `codeFlows[].threadFlows[]`), and `concir bench` (25 correspondence cases across `req_to_net` and `code_to_net`).
