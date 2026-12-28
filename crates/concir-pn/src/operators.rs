@@ -19,11 +19,11 @@ use unipn::analysis::invariants::{
 use unipn::analysis::tpn::{state_class_graph, TpnSemantics};
 use unipn::analysis::{conflict_sets, find_deadlocks, AnalysisConfig, SearchStrategy};
 use unipn::{
-    BackendResult, BackendVerdict, CapacityPolicy, IdMap, Marking, PnBackend, ProfileFlag,
+    BackendResult, BackendVerdict, CapacityPolicy, IdMap, Marking, PlaceId, PnBackend, ProfileFlag,
     QuerySpec, TransitionId,
 };
 
-use crate::model::PnModule;
+use crate::model::{PlaceRole, PnModule};
 use crate::universal::{
     merge_unipn_degradations, to_universal_model, UniversalProvenance,
 };
@@ -150,7 +150,7 @@ pub fn analyze_structural_invariants(net: &PnModule, max_rows: usize) -> Structu
                             model
                                 .net
                                 .place(pid)
-                                .is_some_and(|p| p.kind.capacity_policy == CapacityPolicy::Reject)
+                                .is_some_and(|p| p.capacity.policy == CapacityPolicy::Reject)
                         });
                         if all_reject {
                             ("holds_under_reject_capacity".to_string(), true)
@@ -430,6 +430,33 @@ pub fn resolve_backend_witness(
         .collect()
 }
 
+/// Return the `unipn` [`PlaceId`]s where tokens may legally remain at a
+/// blocked state under ConcIR concurrency semantics (`ControlEnd`,
+/// synchronization resources, and `Data` places), excluding active thread
+/// locations (`Control`, `Wait`, `Reacquire`).
+pub fn concir_allowed_terminal_places(net: &PnModule) -> BTreeSet<PlaceId> {
+    net.places
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            !matches!(
+                p.role,
+                PlaceRole::Control | PlaceRole::Wait | PlaceRole::Reacquire
+            )
+        })
+        .map(|(idx, _)| PlaceId(idx))
+        .collect()
+}
+
+/// Build a backend-neutral [`QuerySpec::DeadlockFreedomOutside`] query that
+/// enforces ConcIR's active-thread deadlock semantics without embedding any
+/// domain place roles inside `unipn`.
+pub fn concir_deadlock_query(net: &PnModule) -> QuerySpec {
+    QuerySpec::DeadlockFreedomOutside {
+        allowed_places: concir_allowed_terminal_places(net),
+    }
+}
+
 /// Verify `query` against `net` using any `unipn` [`PnBackend`] and resolve
 /// any returned counterexample back to ConcIR provenance.
 pub fn run_pn_backend<B: PnBackend>(
@@ -456,19 +483,26 @@ pub fn run_pn_backend<B: PnBackend>(
     let (raw_verdict, verdict) = match result.verdict {
         BackendVerdict::Satisfied => {
             let sound_approx = match query {
-                QuerySpec::DeadlockFreedom => {
+                QuerySpec::DeadlockFreedom | QuerySpec::DeadlockFreedomOutside { .. } => {
                     matches!(approx, ApproximationKind::Exact | ApproximationKind::Extension)
                 }
                 QuerySpec::PlaceBound { .. } => {
                     approx.is_sound_for_pass(PropertyPolarity::Safety)
                 }
-                QuerySpec::ReachableMarking { .. } => matches!(
-                    approx,
-                    ApproximationKind::Exact
-                        | ApproximationKind::Extension
-                        | ApproximationKind::UnderApprox
-                ),
-                QuerySpec::Ctl { .. } | QuerySpec::Ltl { .. } | QuerySpec::Raw { .. } => {
+                QuerySpec::ReachableMarking { .. } | QuerySpec::BoundedReachability { .. } => {
+                    matches!(
+                        approx,
+                        ApproximationKind::Exact
+                            | ApproximationKind::Extension
+                            | ApproximationKind::UnderApprox
+                    )
+                }
+                QuerySpec::Ctl { .. }
+                | QuerySpec::Ltl { .. }
+                | QuerySpec::SteadyState { .. }
+                | QuerySpec::TransientProb { .. }
+                | QuerySpec::ParamSynthesis { .. }
+                | QuerySpec::Raw { .. } => {
                     matches!(approx, ApproximationKind::Exact | ApproximationKind::Extension)
                 }
             };

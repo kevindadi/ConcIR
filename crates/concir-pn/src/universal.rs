@@ -12,10 +12,10 @@ use concir_core::ty::Type;
 use concir_core::verdict::{ApproximationKind, DegradationReport, Diagnostic};
 use serde::{Deserialize, Serialize};
 use unipn::{
-    ArcDir as UnipnArcDir, CapacityPolicy, ClockPolicy, ColorSort, DataStoreSpec, DataVal,
-    ExternalCodec, IdMap, Interval, JsonCodec, LolaCodec, OrisCodec, PlaceId, PlaceRoleTag,
-    PnmlCodec, ProfileFlag, RomeoCodec, TapaalCodec, TinaCodec, TimingSpec, TransitionDataSpec,
-    TransitionId, UniversalBuilder, UniversalModel, UniversalPlace, UniversalTransition,
+    ArcDir as UnipnArcDir, BoundedCapacity, CapacityPolicy, ClockPolicy, ColorSort,
+    DataStoreSpec, DataVal, ExternalCodec, IdMap, Interval, JsonCodec, LolaCodec, OrisCodec,
+    PlaceId, PnmlCodec, ProfileFlag, RomeoCodec, TapaalCodec, TinaCodec, TimingSpec, TokenInit,
+    TransitionId, UniversalBuilder, UniversalModel, UniversalPlaceExt, UniversalTransitionExt,
     UpperBound,
 };
 
@@ -188,19 +188,23 @@ pub fn to_universal_model(net: &PnModule) -> (UniversalModel, UniversalProvenanc
     let has_color = net.profiles.contains(&Profile::Color);
 
     for p in &net.places {
-        let mut kind = UniversalPlace::labeled(&p.name)
-            .with_role(map_place_role_to_unipn(p.role))
-            .with_capacity(p.capacity, CapacityPolicy::Reject);
+        let mut ext = UniversalPlaceExt::default();
         if has_color && let Some(scope) = &p.scope {
-            kind = kind.with_color_sort(ColorSort::Named(scope.clone()));
+            ext.color_sort = Some(ColorSort::Named(scope.clone()));
         }
-        kind.metadata
+        ext.metadata
             .insert("concir.role".to_string(), place_role_key(p.role).to_string());
         if let Some(scope) = &p.scope {
-            kind.metadata
+            ext.metadata
                 .insert("concir.scope".to_string(), scope.clone());
         }
-        let pid = builder.add_marked_place(&p.name, kind, p.init_tokens);
+        let pid = builder.add_place_with(
+            &p.name,
+            p.name.clone(),
+            BoundedCapacity::new(p.capacity, CapacityPolicy::Reject),
+            ext,
+            TokenInit::Count(p.init_tokens),
+        );
         place_ids.insert(p.id, pid);
         prov.place_locs.push(p.loc.clone());
         prov.place_names.push(p.name.clone());
@@ -208,15 +212,11 @@ pub fn to_universal_model(net: &PnModule) -> (UniversalModel, UniversalProvenanc
 
     let mut tr_ids: BTreeMap<usize, TransitionId> = BTreeMap::new();
     for t in &net.transitions {
-        let mut kind = UniversalTransition::labeled(format_action_label(&t.label));
-        if let Ok(label_json) = serde_json::to_string(&t.label) {
-            kind.metadata
-                .insert("concir.action_label".to_string(), label_json);
-        }
+        let mut timing = None;
         if let Some((lo, hi)) = t.time_window {
             match Interval::new(lo, false, UpperBound::Finite { value: hi, open: false }) {
                 Ok(iv) => {
-                    kind = kind.with_timing(TimingSpec::interval(iv));
+                    timing = Some(TimingSpec::interval(iv));
                 }
                 Err(_) => {
                     extra_deg.record(
@@ -231,23 +231,32 @@ pub fn to_universal_model(net: &PnModule) -> (UniversalModel, UniversalProvenanc
                 }
             }
         }
-        let data = TransitionDataSpec {
-            guard: None,
+        let mut ext = UniversalTransitionExt {
             guard_expr: t.guard.as_ref().map(ToString::to_string),
-            update: None,
             reads_vars: t.effects.reads.clone(),
             writes_vars: t.effects.writes.clone(),
+            metadata: BTreeMap::new(),
+            custom: (),
         };
-        if !data.is_empty() {
-            kind = kind.with_data(data);
+        if let Ok(label_json) = serde_json::to_string(&t.label) {
+            ext.metadata
+                .insert("concir.action_label".to_string(), label_json);
         }
         if !t.updates.is_empty()
             && let Ok(updates_json) = serde_json::to_string(&t.updates)
         {
-            kind.metadata
+            ext.metadata
                 .insert("concir.updates".to_string(), updates_json);
         }
-        let tid = builder.add_transition(&t.name, kind);
+        let tid = builder.add_transition_with(
+            &t.name,
+            format_action_label(&t.label),
+            0,
+            timing,
+            None,
+            None,
+            ext,
+        );
         tr_ids.insert(t.id, tid);
         prov.transition_locs.push(t.loc.clone());
         prov.transition_names.push(t.name.clone());
@@ -385,12 +394,12 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
     let mut place_map: BTreeMap<PlaceId, usize> = BTreeMap::new();
     for p in &model.net.places {
         let role = p
-            .kind
+            .ext
             .metadata
             .get("concir.role")
             .and_then(|raw| parse_place_role_key(raw))
-            .unwrap_or_else(|| map_place_role_from_unipn(p.kind.role));
-        let scope = p.kind.metadata.get("concir.scope").cloned();
+            .unwrap_or(PlaceRole::Control);
+        let scope = p.ext.metadata.get("concir.scope").cloned();
         let init_tokens = match model.initial.get(p.id) {
             Some(unipn::TokenInit::Symbolic(_)) => {
                 module.envelope.degradations.push(
@@ -406,7 +415,7 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
             }
             _ => model.initial.tokens(p.id),
         };
-        if p.kind.capacity.is_some() && p.kind.capacity_policy == CapacityPolicy::Clamp {
+        if p.capacity.limit.is_some() && p.capacity.policy == CapacityPolicy::Clamp {
             module.envelope.degradations.push(
                 "from_universal_model",
                 ApproximationKind::Incomplete,
@@ -417,7 +426,7 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
                 Location::Unknown,
             );
         }
-        let capacity = match p.kind.capacity {
+        let capacity = match p.capacity.limit {
             Some(cap) if init_tokens > cap => {
                 module.envelope.degradations.push(
                     "from_universal_model",
@@ -439,7 +448,7 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
     let mut tr_map: BTreeMap<TransitionId, usize> = BTreeMap::new();
     for tr in &model.net.transitions {
         let label = tr
-            .kind
+            .ext
             .metadata
             .get("concir.action_label")
             .and_then(|raw| serde_json::from_str::<ActionLabel>(raw).ok())
@@ -452,7 +461,7 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
             Default::default(),
             Location::Unknown,
         );
-        if let Some(ts) = &tr.kind.timing {
+        if let Some(ts) = &tr.timing {
             match ts.interval {
                 Interval {
                     lower,
@@ -512,17 +521,6 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
                     Location::Unknown,
                 );
             }
-            if ts.core.is_some() {
-                module.envelope.degradations.push(
-                    "from_universal_model",
-                    ApproximationKind::Incomplete,
-                    format!(
-                        "PTPN core binding on '{}' not represented in unipn-ir/1",
-                        tr.name
-                    ),
-                    Location::Unknown,
-                );
-            }
             if ts.urgent {
                 module.envelope.degradations.push(
                     "from_universal_model",
@@ -535,18 +533,18 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
                 );
             }
         }
-        if tr.kind.priority != 0 {
+        if tr.priority != 0 {
             module.envelope.degradations.push(
                 "from_universal_model",
                 ApproximationKind::OverApprox,
                 format!(
                     "transition preemption priority ({}) on '{}' relaxed when lifting to unipn-ir/1",
-                    tr.kind.priority, tr.name
+                    tr.priority, tr.name
                 ),
                 Location::Unknown,
             );
         }
-        if tr.kind.data.as_ref().is_some_and(|d| !d.is_empty()) {
+        if tr.has_data() {
             module.envelope.degradations.push(
                 "from_universal_model",
                 ApproximationKind::OverApprox,
@@ -557,9 +555,7 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
                 Location::Unknown,
             );
         }
-        if tr.kind.metadata.contains_key("concir.updates")
-            && !tr.kind.data.as_ref().is_some_and(|d| !d.is_empty())
-        {
+        if tr.ext.metadata.contains_key("concir.updates") && !tr.has_data() {
             module.envelope.degradations.push(
                 "from_universal_model",
                 ApproximationKind::OverApprox,
@@ -580,7 +576,7 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
         let Some(&tid) = tr_map.get(&arc.transition) else {
             continue;
         };
-        if arc.kind.timing.as_ref().is_some_and(|at| at.age_interval.is_some()) {
+        if arc.timing.as_ref().is_some_and(|at| at.age_interval.is_some()) {
             module.envelope.degradations.push(
                 "from_universal_model",
                 ApproximationKind::OverApprox,
@@ -588,7 +584,7 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
                 Location::Unknown,
             );
         }
-        if arc.kind.data.as_ref().is_some_and(|d| !d.is_empty()) {
+        if arc.inscription.as_ref().is_some_and(|d| !d.is_empty()) {
             module.envelope.degradations.push(
                 "from_universal_model",
                 ApproximationKind::OverApprox,
@@ -728,28 +724,6 @@ fn codec_for(format: ExternalFormat) -> Box<dyn ExternalCodec> {
         ExternalFormat::Romeo => Box::new(RomeoCodec),
         ExternalFormat::Tapaal => Box::new(TapaalCodec),
         ExternalFormat::Oris => Box::new(OrisCodec),
-    }
-}
-
-fn map_place_role_to_unipn(role: PlaceRole) -> PlaceRoleTag {
-    match role {
-        PlaceRole::Control => PlaceRoleTag::Control(unipn::ControlSub::BasicBlock),
-        PlaceRole::ControlEnd => PlaceRoleTag::Control(unipn::ControlSub::FunctionEnd),
-        PlaceRole::Mutex | PlaceRole::RwLock | PlaceRole::Semaphore | PlaceRole::Channel => {
-            PlaceRoleTag::Resource
-        }
-        PlaceRole::Wait | PlaceRole::Reacquire => {
-            PlaceRoleTag::Control(unipn::ControlSub::BasicBlock)
-        }
-        PlaceRole::Data => PlaceRoleTag::Resource,
-    }
-}
-
-fn map_place_role_from_unipn(role: PlaceRoleTag) -> PlaceRole {
-    match role {
-        PlaceRoleTag::Control(unipn::ControlSub::FunctionEnd) => PlaceRole::ControlEnd,
-        PlaceRoleTag::Resource => PlaceRole::Mutex,
-        _ => PlaceRole::Control,
     }
 }
 

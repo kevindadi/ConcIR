@@ -13,7 +13,7 @@
 //! | Surface & IR | `fmt` | Canonical 4-space idempotent `.cir` formatter |
 //! | Surface & IR | `check` | Static dialect verification (`U`/`R`/`C`/`S`/`CS`) |
 //! | Surface & IR | `lower` | Emit lowered `concir-ir/2` JSON (`pn_req`, `pn_design`, `cs`) |
-//! | Surface & IR | `export-pn` | Export `unipn-ir/1` as JSON, `unipn-json` (`unipn-model/2`), DOT, PNML, Tina, LoLA, Romeo, TAPAAL, or ORIS |
+//! | Surface & IR | `export-pn` | Export `unipn-ir/1` as JSON, `unipn-json` (`unipn-model/3`), DOT, PNML, Tina, LoLA, Romeo, TAPAAL, or ORIS |
 //! | Verification | `analyze-pn` | Run UniPN P/T-semiflow invariants, DBM state-class analysis, and LPN backend (json/sarif) |
 //! | Verification | `verify-req` | Verify requirement net `N_req` and deadlock freedom |
 //! | Verification | `verify-design` | Verify `N_design`, `N_req <= N_design` refinement, and design SMT (json/sarif) |
@@ -30,7 +30,7 @@
 //!
 //! # Wire Schemas
 //!
-//! `unipn-ir/1`, `unipn-model/2`, `sarif/2.1.0`, `concir-ir/2`, `concir-bench/1`, `concir-repair-advice/2`, `concir-patch/1`,
+//! `unipn-ir/1`, `unipn-model/3`, `sarif/2.1.0`, `concir-ir/2`, `concir-bench/1`, `concir-repair-advice/2`, `concir-patch/1`,
 //! `concir-provenance/2`, and `concir-mcp-manifest/2`.
 //!
 //! # Exit Codes

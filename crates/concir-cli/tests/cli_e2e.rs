@@ -256,14 +256,14 @@ fn cli_v2_end_to_end_commands() {
     assert!(apn_json["timed"].is_object());
     assert!(apn_json["backend"].is_object());
 
-    // 16. export-pn --format unipn-json emits unipn-model/2 envelope
+    // 16. export-pn --format unipn-json emits unipn-model/3 envelope
     let out = Command::new(bin_path())
         .args(["export-pn", &at, "--format", "unipn-json"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     let model_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(model_json["schema"], "unipn-model/2");
+    assert_eq!(model_json["schema"], "unipn-model/3");
     assert!(model_json["model"]["net"].is_object());
 
     // 17. --format sarif produces valid SARIF 2.1.0 across verification commands

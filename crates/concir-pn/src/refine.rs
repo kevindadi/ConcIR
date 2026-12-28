@@ -243,8 +243,8 @@ pub fn check_pn_refinement(
         });
     }
 
-    if cfg.forbid_lock_divergence && !stut.lock_divergences.is_empty() {
-        let trace_transitions = stut.lock_divergences[0].cycle_edge_tags.clone();
+    if cfg.forbid_lock_divergence && !stut.tau_divergences.is_empty() {
+        let trace_transitions = stut.tau_divergences[0].cycle_edge_tags.clone();
         let witness_steps = trace_to_steps(concrete_net, &trace_transitions);
         let locs: Vec<Location> = witness_steps.iter().map(|s| s.loc.clone()).collect();
         violations.push(RefinementViolation {
