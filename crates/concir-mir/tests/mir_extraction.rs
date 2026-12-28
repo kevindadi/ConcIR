@@ -63,4 +63,25 @@ pub fn peek(p: *const i64) -> i64 { unsafe { *p } }
     let res = extract_source_str("unsafe_test", unsafe_src).expect("extract unsafe");
     assert!(!res.cs.facts.soundness_boundary.complete);
     assert!(res.cs.facts.soundness_boundary.reasons.len() >= 2);
+
+    // 5. U3 temporary mitigation: Atomic* and pure local helper call inside @hole both violate O1.
+    let o1_mitig_src = r#"
+#![forbid(unsafe_code)]
+use std::sync::atomic::{AtomicI64, Ordering};
+pub struct Shared { pub flag: AtomicI64 }
+fn pure_add(x: i64) -> i64 { x + 1 }
+pub fn task_a(shared: std::sync::Arc<Shared>) {
+    // @hole_begin(h_atomic: atomic in hole)
+    let _ = shared.flag.load(Ordering::Acquire);
+    // @hole_end(h_atomic)
+    // @hole_begin(h_helper: pure helper in hole)
+    let _ = pure_add(1);
+    // @hole_end(h_helper)
+}
+"#;
+    let res = extract_source_str("o1_mitig_test", o1_mitig_src).expect("extract o1_mitig");
+    let h_atomic = res.cs.facts.o1_purity.iter().find(|p| p.hole_id == "h_atomic").unwrap();
+    let h_helper = res.cs.facts.o1_purity.iter().find(|p| p.hole_id == "h_helper").unwrap();
+    assert!(!h_atomic.pure, "expected O1 violation for Atomic*::load inside @hole (temporary mitigation)");
+    assert!(!h_helper.pure, "expected O1 violation for pure local helper inside @hole (temporary mitigation)");
 }

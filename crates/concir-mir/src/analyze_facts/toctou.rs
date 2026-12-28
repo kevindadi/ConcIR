@@ -125,31 +125,65 @@ pub(super) fn detect_toctou(
         let mut cur_rel = rel_in.get(&bid).cloned().unwrap_or_default();
 
         for stmt in &bb.stmts {
-            if let MirStmt::Assign { lhs, rhs, .. } = stmt {
-                let Some(dst) = parse_local_id(lhs) else {
-                    continue;
-                };
-                if let Some((res, _)) = aliases.resolve_guarded_field(rhs, meta) {
-                    if held_before.contains(&res) {
-                        cur_live.entry(res).or_default().insert(dst);
-                    }
-                } else {
-                    let refs = extract_all_locals(rhs);
-                    let live_snap: Vec<(String, BTreeSet<u32>)> =
-                        cur_live.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    for (res, locals) in live_snap {
-                        if refs.iter().any(|r| locals.contains(r)) {
-                            cur_live.entry(res).or_default().insert(dst);
+            match stmt {
+                MirStmt::Assign { lhs, rhs, .. } => {
+                    let Some(dst) = parse_local_id(lhs) else {
+                        continue;
+                    };
+                    // Kill previous taint on overwritten local.
+                    kill_local_taint(&mut cur_live, dst);
+                    kill_local_taint(&mut cur_rel, dst);
+
+                    let deref_hits = extract_all_deref_fields(rhs);
+                    let mut seeded_live = false;
+                    for (lid, fidx) in deref_hits {
+                        if let Some(g) = aliases.deref_locals.get(&lid)
+                            && let Some(sname) = g.inner_struct.as_deref()
+                            && let Some(fields) = meta.structs.get(sname)
+                            && fields.iter().any(|f| f.index == fidx)
+                            && held_before.contains(&g.resource)
+                        {
+                            cur_live.entry(g.resource.clone()).or_default().insert(dst);
+                            seeded_live = true;
                         }
                     }
-                    let rel_snap: Vec<(String, BTreeSet<u32>)> =
-                        cur_rel.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    for (res, locals) in rel_snap {
-                        if refs.iter().any(|r| locals.contains(r)) {
-                            cur_rel.entry(res).or_default().insert(dst);
-                        }
+                    if !seeded_live {
+                        let refs = extract_all_locals(rhs);
+                        propagate_locals_taint(&mut cur_live, &refs, dst);
+                        propagate_locals_taint(&mut cur_rel, &refs, dst);
                     }
                 }
+                MirStmt::Other { raw, .. } => {
+                    if let Some(inner) = raw
+                        .trim()
+                        .strip_prefix("StorageDead(")
+                        .and_then(|s| s.strip_suffix(')'))
+                        && let Some(dead_id) = parse_local_id(inner)
+                    {
+                        kill_local_taint(&mut cur_live, dead_id);
+                        kill_local_taint(&mut cur_rel, dead_id);
+                    }
+                }
+            }
+        }
+
+        if let MirTerm::Call {
+            dest: Some(d),
+            func,
+            args,
+            ..
+        } = &bb.terminator
+            && let Some(dst) = parse_local_id(d)
+        {
+            kill_local_taint(&mut cur_live, dst);
+            kill_local_taint(&mut cur_rel, dst);
+            if !is_lock_acquire(func) {
+                let mut refs = Vec::new();
+                for a in args {
+                    refs.extend(extract_all_locals(a));
+                }
+                propagate_locals_taint(&mut cur_live, &refs, dst);
+                propagate_locals_taint(&mut cur_rel, &refs, dst);
             }
         }
 
@@ -195,8 +229,8 @@ pub(super) fn detect_toctou(
         }
     }
 
-    // Check every block strictly against `rel_in[bid]` so locals created inside a second
-    // critical section stay in `live_taint` and never trigger false positives.
+    // Re-step each block with live statement-level `cur_rel` so overwrites/StorageDead
+    // before a write or SwitchInt do not produce false positives.
     let mut reported: BTreeSet<(String, String)> = BTreeSet::new();
     let mut bids: Vec<u32> = mir_fn
         .blocks
@@ -209,50 +243,69 @@ pub(super) fn detect_toctou(
     for bid in bids {
         let bb = &mir_fn.blocks[&bid];
         let held = in_held.get(&bid).cloned().unwrap_or_default();
-        let Some(rel_here) = rel_in.get(&bid) else {
-            continue;
-        };
-        for (res, carried) in rel_here {
-            if carried.is_empty() {
-                continue;
-            }
-            if held.contains(res) {
-                let mut check_expr = |raw: &str, loc: &Location, out: &mut Vec<ToctouSplitFact>| {
-                    for l in extract_all_locals(raw) {
-                        if carried.contains(&l) {
-                            let name = mir_fn
-                                .debug_names
-                                .get(&l)
-                                .cloned()
-                                .unwrap_or_else(|| format!("_{l}"));
-                            if reported.insert((res.clone(), name.clone())) {
-                                out.push(ToctouSplitFact {
-                                    fn_name: mir_fn.name.clone(),
-                                    resource: res.clone(),
-                                    carried_var: name,
-                                    loc: loc.clone(),
-                                });
+        let mut cur_rel = rel_in.get(&bid).cloned().unwrap_or_default();
+
+        for stmt in &bb.stmts {
+            match stmt {
+                MirStmt::Assign { lhs, rhs, loc } => {
+                    if let Some((wres, _)) = aliases.resolve_guarded_field(lhs, meta)
+                        && held.contains(&wres)
+                        && let Some(carried) = cur_rel.get(&wres)
+                    {
+                        for l in extract_all_locals(rhs) {
+                            if carried.contains(&l) {
+                                let name = mir_fn
+                                    .debug_names
+                                    .get(&l)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("_{l}"));
+                                if reported.insert((wres.clone(), name.clone())) {
+                                    out.push(ToctouSplitFact {
+                                        fn_name: mir_fn.name.clone(),
+                                        resource: wres.clone(),
+                                        carried_var: name,
+                                        loc: loc.clone(),
+                                    });
+                                }
                             }
                         }
                     }
-                };
-                if let MirTerm::SwitchInt { discr, loc, .. } = &bb.terminator {
-                    check_expr(discr, loc, out);
-                }
-                for stmt in &bb.stmts {
-                    if let MirStmt::Assign { lhs, rhs, loc } = stmt
-                        && let Some((wres, _)) = aliases.resolve_guarded_field(lhs, meta)
-                        && wres == *res
-                    {
-                        check_expr(rhs, loc, out);
+                    if let Some(dst) = parse_local_id(lhs) {
+                        kill_local_taint(&mut cur_rel, dst);
+                        if extract_all_deref_fields(rhs).is_empty() {
+                            let refs = extract_all_locals(rhs);
+                            propagate_locals_taint(&mut cur_rel, &refs, dst);
+                        }
                     }
                 }
-            } else if let MirTerm::SwitchInt { discr, loc, .. } = &bb.terminator {
-                let hits: Vec<u32> = extract_all_locals(discr)
-                    .into_iter()
+                MirStmt::Other { raw, .. } => {
+                    if let Some(inner) = raw
+                        .trim()
+                        .strip_prefix("StorageDead(")
+                        .and_then(|s| s.strip_suffix(')'))
+                        && let Some(dead_id) = parse_local_id(inner)
+                    {
+                        kill_local_taint(&mut cur_rel, dead_id);
+                    }
+                }
+            }
+        }
+
+        if let MirTerm::SwitchInt { discr, loc, .. } = &bb.terminator {
+            let discr_locals = extract_all_locals(discr);
+            for (res, carried) in &cur_rel {
+                if carried.is_empty() {
+                    continue;
+                }
+                let hits: Vec<u32> = discr_locals
+                    .iter()
+                    .copied()
                     .filter(|l| carried.contains(l))
                     .collect();
-                if !hits.is_empty() && can_reach_reacquire(mir_fn, aliases, bid, res) {
+                if hits.is_empty() {
+                    continue;
+                }
+                if held.contains(res) || can_reach_reacquire(mir_fn, aliases, bid, res) {
                     for l in hits {
                         let name = mir_fn
                             .debug_names
@@ -270,6 +323,22 @@ pub(super) fn detect_toctou(
                     }
                 }
             }
+        }
+    }
+}
+
+fn kill_local_taint(map: &mut BTreeMap<String, BTreeSet<u32>>, local: u32) {
+    for set in map.values_mut() {
+        set.remove(&local);
+    }
+}
+
+fn propagate_locals_taint(map: &mut BTreeMap<String, BTreeSet<u32>>, refs: &[u32], dst: u32) {
+    let snap: Vec<(String, BTreeSet<u32>)> =
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    for (res, locals) in snap {
+        if refs.iter().any(|r| locals.contains(r)) {
+            map.entry(res).or_default().insert(dst);
         }
     }
 }
@@ -332,14 +401,18 @@ pub fn normal_succs(term: &MirTerm) -> Vec<u32> {
 }
 
 pub fn is_lock_acquire(func: &str) -> bool {
-    (func.contains("Mutex") && func.contains("::lock"))
-        || (func.contains("RwLock") && (func.contains("::read") || func.contains("::write")))
+    (func.contains("Mutex") && (func.contains("::lock") || func.contains("::try_lock")))
+        || (func.contains("RwLock")
+            && (func.contains("::read")
+                || func.contains("::write")
+                || func.contains("::try_read")
+                || func.contains("::try_write")))
 }
 
 pub fn lock_mode_from_func(func: &str) -> LockMode {
-    if func.contains("RwLock") && func.contains("::read") {
+    if func.contains("RwLock") && (func.contains("::read") || func.contains("::try_read")) {
         LockMode::RwRead
-    } else if func.contains("RwLock") && func.contains("::write") {
+    } else if func.contains("RwLock") && (func.contains("::write") || func.contains("::try_write")) {
         LockMode::RwWrite
     } else {
         LockMode::Mutex
@@ -357,11 +430,97 @@ pub(super) fn is_sync_or_async_call(func: &str) -> bool {
         || func.contains("CountingSemaphore::acquire")
         || func.contains("CountingSemaphore::release")
         || func.contains("SyncSender")
+        || func.contains("mpsc::Sender")
+        || func.contains("Sender::send")
         || func.contains("Receiver")
         || func.contains("thread::scope")
+        || func.contains("thread::spawn")
+        || func.contains("thread::Builder")
+        || func.contains("JoinHandle::join")
+        || func.contains("Barrier::wait")
+        || func.contains("Once::")
+        || func.contains("OnceLock::")
+        || func.contains("tokio::spawn")
         || func.contains("Scope::")
         || func.contains("Future>::poll")
         || func.contains("IntoFuture>::into_future")
+        // MITIGATION(temporary, #11/#19): forbid Atomic* and fences inside @hole
+        // pending a final purity design.
+        || func.contains("atomic::Atomic")
+        || func.contains("Atomic::<")
+        || func.contains("AtomicBool::")
+        || func.contains("AtomicI8::")
+        || func.contains("AtomicI16::")
+        || func.contains("AtomicI32::")
+        || func.contains("AtomicI64::")
+        || func.contains("AtomicI128::")
+        || func.contains("AtomicIsize::")
+        || func.contains("AtomicU8::")
+        || func.contains("AtomicU16::")
+        || func.contains("AtomicU32::")
+        || func.contains("AtomicU64::")
+        || func.contains("AtomicU128::")
+        || func.contains("AtomicUsize::")
+        || func.contains("AtomicPtr::")
+        || func.contains("atomic::fence")
+        || func.contains("compiler_fence")
+}
+
+pub(super) fn is_guard_drop_call(
+    func: &str,
+    args: &[String],
+    aliases: Option<&FunctionAliases>,
+) -> bool {
+    func.contains("mem::drop")
+        && args
+            .first()
+            .and_then(|a| parse_local_id(a))
+            .is_some_and(|id| aliases.is_some_and(|al| al.guard_locals.contains_key(&id)))
+}
+
+pub(super) fn normalize_callee_name(func: &str) -> &str {
+    func.split('<').next().unwrap_or(func).trim()
+}
+
+pub(super) fn is_dynamic_lock_collection_type(ty: &str) -> bool {
+    let compact = ty.replace(' ', "");
+    if !(compact.contains("Mutex<") || compact.contains("RwLock<")) {
+        return false;
+    }
+    for prefix in [
+        "Vec<",
+        "HashMap<",
+        "BTreeMap<",
+        "VecDeque<",
+        "LinkedList<",
+        "HashSet<",
+        "BTreeSet<",
+        "Box<[",
+        "Arc<[",
+    ] {
+        if compact.contains(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn extract_downcast_ok_local(rhs: &str) -> Option<u32> {
+    let t = rhs.trim();
+    if !(t.contains(" as Ok)")
+        || t.contains(" as Continue)")
+        || t.contains(" as variant#0)"))
+    {
+        return None;
+    }
+    let inner = t
+        .strip_prefix("copy ")
+        .or_else(|| t.strip_prefix("move "))
+        .unwrap_or(t);
+    let after = inner.trim_start_matches('(');
+    let after = after.strip_prefix('_')?;
+    let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+    (digits_len > 0).then(|| after[..digits_len].parse::<u32>().ok()).flatten()
 }
 
 pub(super) fn loc_in_region(loc: &Location, file: &str, start: u32, end: u32) -> bool {
@@ -406,13 +565,55 @@ pub(super) fn extract_variant_field_local(s: &str) -> Option<String> {
 }
 
 pub fn extract_inner_struct(ty: &str) -> Option<String> {
-    // Handles `Mutex<Guarded_acct_a>`, `MutexGuard<'_, Guarded_acct_a>`, `RwLock<Guarded_cache>`.
-    let open = ty.find('<')?;
-    let close = ty.rfind('>')?;
-    let inner = ty[open + 1..close].trim();
-    let last = inner.split(',').next_back()?.trim();
-    let clean = last.rsplit("::").next().unwrap_or(last).trim().to_string();
-    (!clean.is_empty()).then_some(clean)
+    // Handles `Mutex<Guarded_acct_a>`, `MutexGuard<'_, Guarded_acct_a>`, `RwLock<Guarded_cache>`,
+    // and nested wrappers like `Result<MutexGuard<'_, Guarded_a>, PoisonError<...>>`.
+    let mut cur = ty.trim();
+    for _ in 0..4 {
+        let open = cur.find('<')?;
+        let mut depth = 0i32;
+        let mut close = None;
+        for (idx, b) in cur.bytes().enumerate().skip(open) {
+            match b {
+                b'<' => depth += 1,
+                b'>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close?;
+        let head = cur[..open].rsplit("::").next().unwrap_or(&cur[..open]).trim();
+        let inner = &cur[open + 1..close];
+        // Split top-level comma args respecting nested `<...>`.
+        let mut args = Vec::new();
+        let mut d = 0i32;
+        let mut start = 0usize;
+        for (i, b) in inner.bytes().enumerate() {
+            match b {
+                b'<' | b'(' | b'[' => d += 1,
+                b'>' | b')' | b']' => d -= 1,
+                b',' if d == 0 => {
+                    args.push(inner[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        args.push(inner[start..].trim());
+        if matches!(head, "Result" | "ControlFlow" | "Option") {
+            cur = args.first().copied()?.trim();
+            continue;
+        }
+        let last = args.last().copied()?.trim();
+        let no_gen = last.split('<').next().unwrap_or(last).trim();
+        let clean = no_gen.rsplit("::").next().unwrap_or(no_gen).trim();
+        return (!clean.is_empty()).then(|| clean.to_string());
+    }
+    None
 }
 
 pub fn extract_all_locals(s: &str) -> Vec<u32> {

@@ -56,13 +56,13 @@ impl FunctionAliases {
         Some((g.resource.clone(), field.name.clone()))
     }
 
-    /// Resolve a direct field projection on `Shared` (`((*_s).idx)`).
+    /// Resolve a direct field projection on `Shared` (`((*_s).idx)` or `&((*_s).idx)`).
     pub fn resolve_shared_field(
         &self,
         place: &str,
         meta: &SourceMeta,
     ) -> Option<(String, String)> {
-        let (local_id, field_idx) = parse_deref_field(place)?;
+        let (local_id, field_idx) = parse_ref_deref_field(place)?;
         if !self.shared_locals.contains(&local_id) {
             return None;
         }
@@ -72,28 +72,130 @@ impl FunctionAliases {
     }
 }
 
-/// Parse `((*_N).K: Ty)` / `(*_N).K` / `copy ((*_N).K: Ty)` into `(N, K)`.
+fn strip_balanced_outer_parens(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) else {
+            return s;
+        };
+        let bytes = s.as_bytes();
+        let mut depth = 0i32;
+        let mut wraps_all = true;
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 && i + 1 < bytes.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            s = inner;
+        } else {
+            return s;
+        }
+    }
+}
+
+fn strip_trailing_type_annot(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'>' if i.checked_sub(1).map(|p| bytes[p]) != Some(b'-') => depth -= 1,
+            b':' if depth == 0 => {
+                if bytes.get(i + 1) == Some(&b':') {
+                    i += 2;
+                    continue;
+                }
+                return s[..i].trim();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    s.trim()
+}
+
+/// Strictly parse a standalone `((*_N).K: Ty)` / `(*_N).K` / `copy ((*_N).K: Ty)` into `(N, K)`.
 pub fn parse_deref_field(raw: &str) -> Option<(u32, usize)> {
     let mut s = raw
         .trim()
         .strip_prefix("copy ")
         .or_else(|| raw.trim().strip_prefix("move "))
         .unwrap_or(raw.trim());
-    while let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
-        s = inner.trim();
+    s = strip_balanced_outer_parens(s);
+    s = strip_trailing_type_annot(s);
+    s = strip_balanced_outer_parens(s);
+    let after_star = s.strip_prefix("(*_")?;
+    let num_len = after_star.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if num_len == 0 {
+        return None;
     }
-    // Strip optional trailing `: Type` inside parens.
-    let s = s.split(':').next().unwrap_or(s).trim();
-    let star_pos = s.find("(*_")?;
-    let after_star = &s[star_pos + 3..];
-    let num_s: String = after_star.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let local_id = num_s.parse::<u32>().ok()?;
-    let rest = &after_star[num_s.len()..];
-    let dot_pos = rest.find(").")?;
-    let idx_part = &rest[dot_pos + 2..];
-    let idx_s: String = idx_part.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let field_idx = idx_s.parse::<usize>().ok()?;
+    let local_id = after_star[..num_len].parse::<u32>().ok()?;
+    let after_idx_prefix = after_star[num_len..].strip_prefix(").")?;
+    let idx_len = after_idx_prefix
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if idx_len == 0 || idx_len != after_idx_prefix.len() {
+        return None;
+    }
+    let field_idx = after_idx_prefix.parse::<usize>().ok()?;
     Some((local_id, field_idx))
+}
+
+/// Parse `&((*_N).K: Ty)`, `&mut (*_N).K`, `&raw const (*_N).K`, or bare `(*_N).K`.
+pub fn parse_ref_deref_field(raw: &str) -> Option<(u32, usize)> {
+    let t = raw.trim();
+    let inner = t
+        .strip_prefix("&raw const ")
+        .or_else(|| t.strip_prefix("&raw mut "))
+        .or_else(|| t.strip_prefix("&mut "))
+        .or_else(|| t.strip_prefix('&'))
+        .unwrap_or(t);
+    parse_deref_field(inner)
+}
+
+/// Extract every `(*_N).K` projection occurring anywhere inside a compound MIR expression.
+pub fn extract_all_deref_fields(raw: &str) -> Vec<(u32, usize)> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if &bytes[i..i + 3] == b"(*_" {
+            let start = i + 3;
+            let mut j = start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start && bytes.get(j) == Some(&b')') && bytes.get(j + 1) == Some(&b'.') {
+                let k_start = j + 2;
+                let mut k = k_start;
+                while k < bytes.len() && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k > k_start
+                    && let Ok(local_id) = raw[start..j].parse::<u32>()
+                    && let Ok(field_idx) = raw[k_start..k].parse::<usize>()
+                {
+                    out.push((local_id, field_idx));
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Build local-to-resource alias table by running a fixed-point pass over `mir_fn`.
@@ -114,19 +216,19 @@ pub fn resolve_function_aliases(mir_fn: &MirFn, meta: &SourceMeta) -> FunctionAl
         }
     }
 
-    // Coroutine fields carry captured `Arc<Shared>` inside `variant#3` projections.
+    // Coroutine fields and closure captures carry `Arc<Shared>` / `&Arc<Shared>`.
     for (local_id, ty) in &mir_fn.locals {
         let compact = ty.replace(' ', "");
-        if compact == "Arc<Shared>"
-            || compact == "std::sync::Arc<Shared>"
+        if compact.contains("Arc<Shared>")
             || compact == "&Shared"
             || compact == "&mutShared"
+            || compact == "Shared"
         {
             al.shared_locals.insert(*local_id);
         }
     }
 
-    for _ in 0..4 {
+    for _ in 0..64 {
         let mut changed = false;
         for bb in mir_fn.blocks.values() {
             if bb.is_cleanup {
@@ -150,6 +252,11 @@ pub fn resolve_function_aliases(mir_fn: &MirFn, meta: &SourceMeta) -> FunctionAl
                         }
                         if let Some(v) = al.standalone_locks.get(&src_local).cloned()
                             && al.standalone_locks.insert(dst, v).is_none()
+                        {
+                            changed = true;
+                        }
+                        if let Some(v) = al.pending_guard_results.get(&src_local).cloned()
+                            && al.pending_guard_results.insert(dst, v).is_none()
                         {
                             changed = true;
                         }
@@ -188,6 +295,13 @@ pub fn resolve_function_aliases(mir_fn: &MirFn, meta: &SourceMeta) -> FunctionAl
                         {
                             changed = true;
                         }
+                    }
+                    // Downcast projections from `Result::Ok` / `ControlFlow::Continue` / `variant#0`.
+                    if let Some(src_local) = extract_downcast_ok_local(rhs)
+                        && let Some(info) = al.pending_guard_results.get(&src_local).cloned()
+                        && al.guard_locals.insert(dst, info).is_none()
+                    {
+                        changed = true;
                     }
                     // Field pointer projection `&((*_s).k: Ty)`
                     if let Some((fname, fty)) = al.resolve_shared_field(rhs, meta) {
@@ -278,16 +392,21 @@ pub fn resolve_function_aliases(mir_fn: &MirFn, meta: &SourceMeta) -> FunctionAl
                             }
                         }
                     }
-                } else if func.contains("Result::") && (func.contains("::unwrap") || func.contains("::expect"))
-                    || func.contains("::unwrap")
-                    || func.contains("::expect")
+                } else if func.contains("Try>::branch")
+                    && let Some(arg0) = args.first().and_then(|a| parse_local_id(a))
+                    && let Some(info) = al.pending_guard_results.get(&arg0).cloned()
+                    && al.pending_guard_results.insert(dest_id, info).is_none()
                 {
-                    if let Some(arg0) = args.first().and_then(|a| parse_local_id(a))
-                        && let Some(info) = al.pending_guard_results.get(&arg0).cloned()
-                        && al.guard_locals.insert(dest_id, info).is_none()
-                    {
-                        changed = true;
-                    }
+                    changed = true;
+                } else if (func.contains("::unwrap")
+                    || func.contains("::expect")
+                    || func.contains("PoisonError::into_inner")
+                    || func.contains("unwrap_or_else"))
+                    && let Some(arg0) = args.first().and_then(|a| parse_local_id(a))
+                    && let Some(info) = al.pending_guard_results.get(&arg0).cloned()
+                    && al.guard_locals.insert(dest_id, info).is_none()
+                {
+                    changed = true;
                 } else if func.contains("Condvar::wait")
                     && let Some(arg1) = args.get(1).and_then(|a| parse_local_id(a))
                     && let Some(info) = al.guard_locals.get(&arg1).cloned()
@@ -312,6 +431,8 @@ pub fn analyze_mir_facts(mir_fns: &[MirFn], meta: &SourceMeta) -> (MirFacts, boo
     let mut lock_across_await = Vec::new();
     let mut toctou_splits = Vec::new();
     let mut raw_ptr_seen = false;
+    let mut dynamic_lock_reasons = Vec::new();
+    let mut fn_aliases_map: BTreeMap<String, FunctionAliases> = BTreeMap::new();
 
     for mir_fn in mir_fns {
         // Detect raw pointer MIR patterns (skip safe compiler-generated coroutine Context transmutes).
@@ -322,6 +443,23 @@ pub fn analyze_mir_facts(mir_fns: &[MirFn], meta: &SourceMeta) -> (MirFacts, boo
                 {
                     raw_ptr_seen = true;
                 }
+            }
+        }
+        // Detect dynamic lock collections in MIR local types.
+        for ty in mir_fn.locals.values() {
+            if is_dynamic_lock_collection_type(ty) {
+                dynamic_lock_reasons.push(concir_core::verdict::BoundaryReason {
+                    kind: "dynamic_lock_collection".into(),
+                    detail: format!(
+                        "MIR local in '{}' has dynamic lock collection type `{ty}`",
+                        mir_fn.name
+                    ),
+                    loc: Location::Named {
+                        label: mir_fn.name.clone(),
+                        child: Box::new(Location::Unknown),
+                    },
+                });
+                break;
             }
         }
 
@@ -374,14 +512,21 @@ pub fn analyze_mir_facts(mir_fns: &[MirFn], meta: &SourceMeta) -> (MirFacts, boo
                             definitely_held_locks: held.clone(),
                             loc: loc.clone(),
                         });
-                    } else if let Some((res, field)) = aliases.resolve_guarded_field(rhs, meta) {
-                        o3_data_guards.push(DataGuardFact {
-                            field: format!("{res}.{field}"),
-                            access_kind: AccessKind::Read,
-                            required_lock: Some(res),
-                            definitely_held_locks: held.clone(),
-                            loc: loc.clone(),
-                        });
+                    }
+                    for (lid, fidx) in extract_all_deref_fields(rhs) {
+                        if let Some(g) = aliases.deref_locals.get(&lid)
+                            && let Some(sname) = g.inner_struct.as_deref()
+                            && let Some(fields) = meta.structs.get(sname)
+                            && let Some(field) = fields.iter().find(|f| f.index == fidx)
+                        {
+                            o3_data_guards.push(DataGuardFact {
+                                field: format!("{}.{}", g.resource, field.name),
+                                access_kind: AccessKind::Read,
+                                required_lock: Some(g.resource.clone()),
+                                definitely_held_locks: held.clone(),
+                                loc: loc.clone(),
+                            });
+                        }
                     }
                     // Check unguarded plain/Cell/RefCell/UnsafeCell field accesses on `Shared`.
                     if let Some((fname, _)) = aliases.resolve_shared_field(lhs, meta)
@@ -405,7 +550,14 @@ pub fn analyze_mir_facts(mir_fns: &[MirFn], meta: &SourceMeta) -> (MirFacts, boo
                 && let Some((fname, _)) = aliases.shared_field_ptrs.get(&arg0)
                 && meta.unguarded_shared_fields.iter().any(|(_, f, _, _)| f == fname)
             {
-                let ak = if func.contains("set") || func.contains("borrow_mut") || func.contains("get") {
+                let ak = if func.contains("UnsafeCell::")
+                    || func.contains("set")
+                    || func.contains("borrow_mut")
+                    || func.contains("replace")
+                    || func.contains("swap")
+                    || func.contains("take")
+                    || func.contains("get_mut")
+                {
                     AccessKind::Write
                 } else {
                     AccessKind::Read
@@ -422,24 +574,68 @@ pub fn analyze_mir_facts(mir_fns: &[MirFn], meta: &SourceMeta) -> (MirFacts, boo
 
         // 3. `toctou_splits`: taint locals from a guarded field read, check reuse after release+reacquire.
         detect_toctou(mir_fn, &aliases, meta, &in_held, &out_held, &mut toctou_splits);
+        fn_aliases_map.insert(mir_fn.name.clone(), aliases);
     }
 
-    // 4. `O1` hole purity checks against all `@hole_begin .. @hole_end` regions.
+    // 4. `O1` hole purity checks (transitive call graph) against all `@hole_begin .. @hole_end` regions.
+    let mut impure_fns: BTreeSet<String> = BTreeSet::new();
+    for mir_fn in mir_fns {
+        if mir_fn.name.contains("CountingSemaphore") {
+            continue;
+        }
+        let aliases = fn_aliases_map.get(&mir_fn.name);
+        let direct_impure = mir_fn.blocks.values().any(|bb| {
+            !bb.is_cleanup
+                && matches!(&bb.terminator, MirTerm::Call { func, args, .. }
+                    if is_sync_or_async_call(func) || is_guard_drop_call(func, args, aliases))
+        });
+        if direct_impure {
+            impure_fns.insert(mir_fn.name.clone());
+        }
+    }
+    loop {
+        let mut changed = false;
+        for mir_fn in mir_fns {
+            if mir_fn.name.contains("CountingSemaphore") || impure_fns.contains(&mir_fn.name) {
+                continue;
+            }
+            let calls_impure = mir_fn.blocks.values().any(|bb| {
+                !bb.is_cleanup
+                    && matches!(&bb.terminator, MirTerm::Call { func, .. }
+                        if impure_fns.contains(normalize_callee_name(func)))
+            });
+            if calls_impure && impure_fns.insert(mir_fn.name.clone()) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // MITIGATION(temporary, #11/#19): disallow ALL crate-local helper calls inside @hole
+    // pending a final purity design.
+    let local_fn_names: BTreeSet<&str> = mir_fns.iter().map(|f| f.name.as_str()).collect();
+
     for hole in &meta.holes {
         let mut chain = Vec::new();
         for mir_fn in mir_fns {
             if mir_fn.name.contains("CountingSemaphore") {
                 continue;
             }
+            let aliases = fn_aliases_map.get(&mir_fn.name);
             for bb in mir_fn.blocks.values() {
                 if bb.is_cleanup {
                     continue;
                 }
-                if let MirTerm::Call { func, loc, .. } = &bb.terminator
+                if let MirTerm::Call { func, args, loc, .. } = &bb.terminator
                     && loc_in_region(loc, &hole.file, hole.start_line, hole.end_line)
-                    && is_sync_or_async_call(func)
+                    && (is_sync_or_async_call(func)
+                        || is_guard_drop_call(func, args, aliases)
+                        || impure_fns.contains(normalize_callee_name(func))
+                        || local_fn_names.contains(normalize_callee_name(func)))
                 {
-                    let short = func.split('<').next().unwrap_or(func).trim().to_string();
+                    let short = normalize_callee_name(func).to_string();
                     if !chain.contains(&short) {
                         chain.push(short);
                     }
@@ -460,10 +656,12 @@ pub fn analyze_mir_facts(mir_fns: &[MirFn], meta: &SourceMeta) -> (MirFacts, boo
         });
     }
 
-    let soundness_boundary = if meta.boundary_reasons.is_empty() {
+    let mut all_reasons = meta.boundary_reasons.clone();
+    all_reasons.extend(dynamic_lock_reasons);
+    let soundness_boundary = if all_reasons.is_empty() {
         SoundnessBoundary::complete()
     } else {
-        SoundnessBoundary::incomplete(meta.boundary_reasons.clone())
+        SoundnessBoundary::incomplete(all_reasons)
     };
 
     (
