@@ -55,6 +55,7 @@ pub mod explore;
 pub mod model;
 pub mod operators;
 pub mod refine;
+pub mod schema;
 pub mod universal;
 pub mod verify;
 
@@ -73,6 +74,12 @@ pub use operators::{
     TimedAnalysisReport,
 };
 pub use refine::{check_pn_refinement, RefinementConfig, RefinementReport, RefinementViolation};
+pub use schema::{
+    concir_preserved_set, concir_visible_for_vars, concir_visible_transitions,
+    explore_pn_with_por, reduce_concir_net, ConcirBuiltinIndependence, ConcirGuard, ConcirNet,
+    ConcirNetSchema, ConcirPlaceMeta, ConcirStepEvent, ConcirTransitionMeta,
+    ConcirTransitionSystem, ConcirUpdate,
+};
 pub use universal::{
     concir_approx_to_unipn, export_external, from_universal_model, import_external,
     merge_unipn_degradations, to_universal_model, unipn_approx_to_concir, ExternalExport,

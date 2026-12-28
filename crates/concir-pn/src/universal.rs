@@ -8,18 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use concir_core::expr::Value;
 use concir_core::interfaces::ActionLabel;
 use concir_core::loc::Location;
-use concir_core::ty::Type;
 use concir_core::verdict::{ApproximationKind, DegradationReport, Diagnostic};
 use serde::{Deserialize, Serialize};
 use unipn::{
-    ArcDir as UnipnArcDir, BoundedCapacity, CapacityPolicy, ClockPolicy, ColorSort,
-    DataStoreSpec, DataVal, ExternalCodec, IdMap, Interval, JsonCodec, LolaCodec, OrisCodec,
-    PlaceId, PnmlCodec, ProfileFlag, RomeoCodec, TapaalCodec, TinaCodec, TimingSpec, TokenInit,
-    TransitionId, UniversalBuilder, UniversalModel, UniversalPlaceExt, UniversalTransitionExt,
-    UpperBound,
+    ArcDir as UnipnArcDir, CapacityPolicy, ClockPolicy, DataVal, ExternalCodec, IdMap, Interval,
+    JsonCodec, LolaCodec, OrisCodec, PlaceId, PnmlCodec, ProfileFlag, RomeoCodec, TapaalCodec,
+    TinaCodec, TransitionId, UniversalModel, UpperBound,
 };
 
-use crate::explore::initial_state;
 use crate::model::{ArcDir, PlaceRole, PnModule, Profile};
 
 /// External Petri-net interchange formats supported through `unipn` codecs.
@@ -178,205 +174,11 @@ pub struct ExternalImport {
 }
 
 /// Convert a ConcIR [`PnModule`] (`unipn-ir/1`) into a `unipn` [`UniversalModel`]
-/// plus a [`UniversalProvenance`] table for mapping analysis results back to source.
+/// via [`crate::schema::ConcirNet`] and `LiftToUniversal`, returning a
+/// [`UniversalProvenance`] table for mapping analysis results back to source.
 pub fn to_universal_model(net: &PnModule) -> (UniversalModel, UniversalProvenance) {
-    let mut builder = UniversalBuilder::new();
-    let mut prov = UniversalProvenance::default();
-    let mut extra_deg = unipn::DegradationReport::new();
-
-    let mut place_ids: BTreeMap<usize, PlaceId> = BTreeMap::new();
-    let has_color = net.profiles.contains(&Profile::Color);
-
-    for p in &net.places {
-        let mut ext = UniversalPlaceExt::default();
-        if has_color && let Some(scope) = &p.scope {
-            ext.color_sort = Some(ColorSort::Named(scope.clone()));
-        }
-        ext.metadata
-            .insert("concir.role".to_string(), place_role_key(p.role).to_string());
-        if let Some(scope) = &p.scope {
-            ext.metadata
-                .insert("concir.scope".to_string(), scope.clone());
-        }
-        let pid = builder.add_place_with(
-            &p.name,
-            p.name.clone(),
-            BoundedCapacity::new(p.capacity, CapacityPolicy::Reject),
-            ext,
-            TokenInit::Count(p.init_tokens),
-        );
-        place_ids.insert(p.id, pid);
-        prov.place_locs.push(p.loc.clone());
-        prov.place_names.push(p.name.clone());
-    }
-
-    let mut tr_ids: BTreeMap<usize, TransitionId> = BTreeMap::new();
-    for t in &net.transitions {
-        let mut timing = None;
-        if let Some((lo, hi)) = t.time_window {
-            match Interval::new(lo, false, UpperBound::Finite { value: hi, open: false }) {
-                Ok(iv) => {
-                    timing = Some(TimingSpec::interval(iv));
-                }
-                Err(_) => {
-                    extra_deg.record(
-                        "to_universal_model",
-                        Some(ProfileFlag::Time),
-                        unipn::ApproximationKind::Incomplete,
-                        format!(
-                            "transition '{}' has invalid time_window [{lo}, {hi}]",
-                            t.name
-                        ),
-                    );
-                }
-            }
-        }
-        let mut ext = UniversalTransitionExt {
-            guard_expr: t.guard.as_ref().map(ToString::to_string),
-            reads_vars: t.effects.reads.clone(),
-            writes_vars: t.effects.writes.clone(),
-            metadata: BTreeMap::new(),
-            custom: (),
-        };
-        if let Ok(label_json) = serde_json::to_string(&t.label) {
-            ext.metadata
-                .insert("concir.action_label".to_string(), label_json);
-        }
-        if !t.updates.is_empty()
-            && let Ok(updates_json) = serde_json::to_string(&t.updates)
-        {
-            ext.metadata
-                .insert("concir.updates".to_string(), updates_json);
-        }
-        let tid = builder.add_transition_with(
-            &t.name,
-            format_action_label(&t.label),
-            0,
-            timing,
-            None,
-            None,
-            ext,
-        );
-        tr_ids.insert(t.id, tid);
-        prov.transition_locs.push(t.loc.clone());
-        prov.transition_names.push(t.name.clone());
-        prov.transition_labels.push(t.label.clone());
-    }
-
-    let mut bcast_in: BTreeMap<usize, Vec<PlaceId>> = BTreeMap::new();
-    let mut bcast_out: BTreeMap<usize, Vec<PlaceId>> = BTreeMap::new();
-
-    for arc in &net.arcs {
-        let Some(&pid) = place_ids.get(&arc.place) else {
-            extra_deg.record(
-                "to_universal_model",
-                None,
-                unipn::ApproximationKind::Incomplete,
-                format!("arc references unknown place id {}", arc.place),
-            );
-            continue;
-        };
-        let Some(&tid) = tr_ids.get(&arc.transition) else {
-            extra_deg.record(
-                "to_universal_model",
-                None,
-                unipn::ApproximationKind::Incomplete,
-                format!("arc references unknown transition id {}", arc.transition),
-            );
-            continue;
-        };
-        match arc.dir {
-            ArcDir::BroadcastIn => bcast_in.entry(arc.transition).or_default().push(pid),
-            ArcDir::BroadcastOut => bcast_out.entry(arc.transition).or_default().push(pid),
-            ArcDir::In | ArcDir::Out | ArcDir::Read | ArcDir::Inhibit => {
-                if arc.weight == 0 {
-                    extra_deg.record(
-                        "to_universal_model",
-                        None,
-                        unipn::ApproximationKind::Incomplete,
-                        format!(
-                            "skipped weight-0 arc on place {} -> transition {}",
-                            arc.place, arc.transition
-                        ),
-                    );
-                    continue;
-                }
-                match arc.dir {
-                    ArcDir::In => builder.add_input(pid, tid, arc.weight),
-                    ArcDir::Out => builder.add_output(tid, pid, arc.weight),
-                    ArcDir::Read => builder.add_read(pid, tid, arc.weight),
-                    ArcDir::Inhibit => builder.add_inhibitor(pid, tid, arc.weight),
-                    ArcDir::BroadcastIn | ArcDir::BroadcastOut => unreachable!(),
-                }
-            }
-        }
-    }
-
-    let mut bcast_keys: BTreeSet<usize> = BTreeSet::new();
-    bcast_keys.extend(bcast_in.keys().copied());
-    bcast_keys.extend(bcast_out.keys().copied());
-    for tr_key in bcast_keys {
-        let Some(&tid) = tr_ids.get(&tr_key) else {
-            continue;
-        };
-        let ins = bcast_in.remove(&tr_key).unwrap_or_default();
-        let outs = bcast_out.remove(&tr_key).unwrap_or_default();
-        if ins.len() != outs.len() {
-            extra_deg.record(
-                "to_universal_model",
-                Some(ProfileFlag::ExtendedArcs),
-                unipn::ApproximationKind::Incomplete,
-                format!(
-                    "unpaired broadcast endpoints on transition id {tr_key} (in={}, out={})",
-                    ins.len(),
-                    outs.len()
-                ),
-            );
-        }
-        for (wait_pid, reacq_pid) in ins.into_iter().zip(outs) {
-            builder.add_broadcast(wait_pid, tid, reacq_pid);
-        }
-    }
-
-    let init = initial_state(net);
-    let mut store = DataStoreSpec::new();
-    for v in &net.vars {
-        let val = init
-            .vars
-            .get(&v.name)
-            .map(value_to_data_val)
-            .unwrap_or(DataVal::Unknown);
-        store.init_vars.insert(v.name.clone(), val);
-        if let Type::BoundedInt { lo, hi } = v.ty
-            && lo <= hi
-        {
-            store.domains.insert(v.name.clone(), (lo, hi));
-        }
-    }
-
-    let mut model = builder.build_model();
-    if !store.is_empty() {
-        model = model.with_data_store(store);
-    }
-    for prof in &net.profiles {
-        match prof {
-            Profile::Pt => model.profiles.insert(ProfileFlag::Pt),
-            Profile::Color => model.profiles.insert(ProfileFlag::Color),
-            Profile::Data => model.profiles.insert(ProfileFlag::Data),
-            Profile::Time => model.profiles.insert(ProfileFlag::Time),
-        }
-    }
-    for entry in &net.envelope.degradations.entries {
-        model.degradations.record(
-            entry.pass.clone(),
-            None,
-            concir_approx_to_unipn(entry.approx),
-            entry.detail.clone(),
-        );
-    }
-    model.degradations.extend(extra_deg);
-
-    (model, prov)
+    let (concir_net, prov) = crate::schema::ConcirNet::from_pn_module(net);
+    (concir_net.to_universal_model(), prov)
 }
 
 /// Lift a `unipn` [`UniversalModel`] back into ConcIR's `unipn-ir/1` ([`PnModule`]),
@@ -727,7 +529,7 @@ fn codec_for(format: ExternalFormat) -> Box<dyn ExternalCodec> {
     }
 }
 
-fn place_role_key(role: PlaceRole) -> &'static str {
+pub(crate) fn place_role_key(role: PlaceRole) -> &'static str {
     match role {
         PlaceRole::Control => "control",
         PlaceRole::ControlEnd => "control_end",
@@ -756,7 +558,7 @@ fn parse_place_role_key(raw: &str) -> Option<PlaceRole> {
     }
 }
 
-fn format_action_label(label: &ActionLabel) -> String {
+pub(crate) fn format_action_label(label: &ActionLabel) -> String {
     match label {
         ActionLabel::Tau => String::new(),
         ActionLabel::Milestone(m) => format!("ms:{m}"),
@@ -765,7 +567,7 @@ fn format_action_label(label: &ActionLabel) -> String {
     }
 }
 
-fn value_to_data_val(value: &Value) -> DataVal {
+pub(crate) fn value_to_data_val(value: &Value) -> DataVal {
     match value {
         Value::Bool(b) => DataVal::Bool(*b),
         Value::Int(n) => i64::try_from(*n).map_or(DataVal::Unknown, DataVal::Int),

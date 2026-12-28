@@ -1,0 +1,442 @@
+use std::collections::BTreeSet;
+
+use concir_core::expr::parse_expr;
+use concir_core::interfaces::{ActionLabel, DialectVerifier};
+use concir_core::loc::{FileId, Location, Span};
+use concir_core::ty::Type;
+use concir_core::verdict::{ApproximationKind, Verdict};
+use concir_dialects::spec::{VerifyBlock, VerifyRule, VerifyRuleKind};
+use concir_pn::{
+    explore_pn, explore_pn_with_por, export_external, from_universal_model, import_external,
+    reduce_concir_net, to_universal_model, verify_pn_obligations, ArcDir, ConcirNet,
+    ConcirStepEvent, ConcirTransitionSystem, ExplorationBounds, ExternalFormat, PlaceRole,
+    PnModule, PnUpdate, Profile, RwFootprint,
+};
+use unipn::analysis::{
+    AnalysisConfig, BuiltinExplorer, ObservableTransitionSystem, PorPreservation, StateExplorer,
+};
+use unipn::TransitionId;
+
+fn loc(line: u32) -> Location {
+    Location::DslSpan(Span::new(FileId(20), line, 1, line, 24))
+}
+
+#[test]
+fn concir_net_schema_lifts_losslessly_to_universal_model_and_codecs() {
+    let mut net = PnModule::new(
+        "rich_schema_net",
+        [Profile::Pt, Profile::Color, Profile::Data, Profile::Time],
+    );
+    net.add_var(
+        "count",
+        Type::BoundedInt { lo: 0, hi: 3 },
+        parse_expr("1").unwrap(),
+        loc(1),
+    );
+    let p_start = net.add_place(
+        "start",
+        PlaceRole::Control,
+        Some("worker".into()),
+        1,
+        Some(2),
+        loc(2),
+    );
+    let p_wait = net.add_place(
+        "wait_q",
+        PlaceRole::Wait,
+        Some("worker".into()),
+        0,
+        None,
+        loc(3),
+    );
+    let p_reacq = net.add_place(
+        "reacq_q",
+        PlaceRole::Reacquire,
+        Some("worker".into()),
+        0,
+        None,
+        loc(4),
+    );
+    let t_notify = net.add_transition(
+        "notify_all",
+        ActionLabel::Sync {
+            op: "notify_all".into(),
+            resource: "cv".into(),
+        },
+        Some(parse_expr("count > 0").unwrap()),
+        vec![PnUpdate {
+            target: "count".into(),
+            expr: parse_expr("count - 1").unwrap(),
+        }],
+        RwFootprint {
+            reads: vec!["count".into()],
+            writes: vec!["count".into()],
+        },
+        loc(5),
+    );
+    net.transitions[t_notify].time_window = Some((1, 4));
+    net.add_arc(p_start, t_notify, ArcDir::In, 1);
+    net.add_arc(p_wait, t_notify, ArcDir::BroadcastIn, 0);
+    net.add_arc(p_reacq, t_notify, ArcDir::BroadcastOut, 0);
+
+    let (concir, _) = ConcirNet::from_pn_module(&net);
+    let direct_model = concir.to_universal_model();
+    let (bridged_model, prov) = to_universal_model(&net);
+    assert_eq!(direct_model, bridged_model);
+    assert_eq!(prov.transition_loc(TransitionId(t_notify)), loc(5));
+    assert_eq!(
+        direct_model.data_store.domains.get("count").copied(),
+        Some((0, 3))
+    );
+    assert_eq!(direct_model.net.places[p_start].capacity.limit, Some(2));
+    assert!(direct_model.profiles.contains(unipn::ProfileFlag::Time));
+    assert!(direct_model.profiles.contains(unipn::ProfileFlag::Data));
+    assert!(direct_model.profiles.contains(unipn::ProfileFlag::Color));
+    assert!(
+        direct_model
+            .net
+            .arcs()
+            .iter()
+            .any(|a| matches!(a.direction, unipn::ArcDir::Broadcast { .. }))
+    );
+
+    let lifted = from_universal_model(&direct_model, "lifted_back");
+    assert!(lifted.verify_dialect().is_empty());
+    assert_eq!(lifted.places[p_wait].role, PlaceRole::Wait);
+    assert_eq!(lifted.places[p_reacq].role, PlaceRole::Reacquire);
+    assert_eq!(lifted.transitions[t_notify].time_window, Some((1, 4)));
+    assert_eq!(
+        lifted.envelope.degradations.overall_approx(),
+        ApproximationKind::OverApprox
+    );
+
+    for fmt in ExternalFormat::ALL {
+        let exported = export_external(&net, *fmt).unwrap();
+        let imported = import_external(&exported.content, *fmt, Some("codec_rt")).unwrap();
+        assert!(imported.module.verify_dialect().is_empty());
+        assert_eq!(imported.module.places.len(), net.places.len());
+        assert_eq!(imported.module.transitions.len(), net.transitions.len());
+    }
+}
+
+#[test]
+fn concir_transition_system_matches_explore_pn_and_observes_faults() {
+    // Simultaneous variable swap plus Broadcast arc execution.
+    let mut net = PnModule::new("swap_broadcast", [Profile::Pt, Profile::Data]);
+    net.add_var(
+        "x",
+        Type::BoundedInt { lo: 0, hi: 5 },
+        parse_expr("1").unwrap(),
+        loc(1),
+    );
+    net.add_var(
+        "y",
+        Type::BoundedInt { lo: 0, hi: 5 },
+        parse_expr("2").unwrap(),
+        loc(2),
+    );
+    let p0 = net.add_place("p0", PlaceRole::Control, None, 1, None, loc(3));
+    let p1 = net.add_place("p1", PlaceRole::ControlEnd, None, 0, None, loc(4));
+    let p_wait = net.add_place("wait", PlaceRole::Wait, None, 2, None, loc(5));
+    let p_reacq = net.add_place("reacq", PlaceRole::Reacquire, None, 0, None, loc(6));
+    let t_swap = net.add_transition(
+        "swap",
+        ActionLabel::Milestone("swapped".into()),
+        Some(parse_expr("x < y").unwrap()),
+        vec![
+            PnUpdate {
+                target: "x".into(),
+                expr: parse_expr("y").unwrap(),
+            },
+            PnUpdate {
+                target: "y".into(),
+                expr: parse_expr("x").unwrap(),
+            },
+        ],
+        RwFootprint::default(),
+        loc(7),
+    );
+    net.add_arc(p0, t_swap, ArcDir::In, 1);
+    net.add_arc(p1, t_swap, ArcDir::Out, 1);
+    net.add_arc(p_wait, t_swap, ArcDir::BroadcastIn, 0);
+    net.add_arc(p_reacq, t_swap, ArcDir::BroadcastOut, 0);
+
+    let g_ref = explore_pn(&net, ExplorationBounds::default());
+    let (concir, _) = ConcirNet::from_pn_module(&net);
+    let sys = ConcirTransitionSystem::new(&concir);
+    let g_schema = BuiltinExplorer::new(AnalysisConfig::default())
+        .explore(&sys, concir.initial_pn_state())
+        .unwrap();
+    assert!(sys.take_faults().is_empty());
+    assert_eq!(g_schema.states.len(), g_ref.states.len());
+    assert_eq!(g_schema.edges.len(), g_ref.edges.len());
+    assert_eq!(g_schema.states, g_ref.states);
+
+    // Fault observation: non-Bool guard -> EvalFault; out-of-range update -> DomainOverflow.
+    let mut faulty = PnModule::new("faulty_net", [Profile::Pt, Profile::Data]);
+    faulty.add_var(
+        "n",
+        Type::BoundedInt { lo: 0, hi: 2 },
+        parse_expr("2").unwrap(),
+        loc(10),
+    );
+    let fp0 = faulty.add_place("start", PlaceRole::Control, None, 1, None, loc(11));
+    let fp1 = faulty.add_place("end", PlaceRole::ControlEnd, None, 0, None, loc(12));
+    let ft_guard = faulty.add_transition(
+        "bad_guard",
+        ActionLabel::Tau,
+        Some(parse_expr("1 + 2").unwrap()),
+        Vec::new(),
+        RwFootprint::default(),
+        loc(13),
+    );
+    let ft_ovf = faulty.add_transition(
+        "overflow_n",
+        ActionLabel::Tau,
+        None,
+        vec![PnUpdate {
+            target: "n".into(),
+            expr: parse_expr("n + 1").unwrap(),
+        }],
+        RwFootprint::default(),
+        loc(14),
+    );
+    faulty.add_arc(fp0, ft_guard, ArcDir::In, 1);
+    faulty.add_arc(fp1, ft_guard, ArcDir::Out, 1);
+    faulty.add_arc(fp0, ft_ovf, ArcDir::In, 1);
+    faulty.add_arc(fp1, ft_ovf, ArcDir::Out, 1);
+
+    let (fconcir, _) = ConcirNet::from_pn_module(&faulty);
+    let fsys = ConcirTransitionSystem::new(&fconcir);
+    let init = fconcir.initial_pn_state();
+
+    let mut events_guard = Vec::new();
+    assert!(
+        fsys.fire_observed(&init, &TransitionId(ft_guard), &mut events_guard)
+            .is_none()
+    );
+    assert!(matches!(
+        events_guard.as_slice(),
+        [ConcirStepEvent::EvalFault { transition, loc: l, .. }]
+            if *transition == TransitionId(ft_guard) && *l == loc(13)
+    ));
+
+    let mut events_ovf = Vec::new();
+    assert!(
+        fsys.fire_observed(&init, &TransitionId(ft_ovf), &mut events_ovf)
+            .is_none()
+    );
+    assert!(matches!(
+        events_ovf.as_slice(),
+        [ConcirStepEvent::DomainOverflow { transition, loc: l, .. }]
+            if *transition == TransitionId(ft_ovf) && *l == loc(14)
+    ));
+}
+
+#[test]
+fn explore_pn_with_por_reduces_independent_threads_and_preserves_data_and_builtin_deps() {
+    // 3 independent threads each taking 3 silent steps before completing.
+    let mut net = PnModule::new("three_threads", [Profile::Pt]);
+    let mut targets = Vec::new();
+    for i in 0..3 {
+        let scope = format!("t{i}");
+        targets.push(vec![scope.clone()]);
+        let p0 = net.add_place(format!("{scope}_p0"), PlaceRole::Control, Some(scope.clone()), 1, None, loc(1));
+        let p1 = net.add_place(format!("{scope}_p1"), PlaceRole::Control, Some(scope.clone()), 0, None, loc(2));
+        let p2 = net.add_place(format!("{scope}_p2"), PlaceRole::Control, Some(scope.clone()), 0, None, loc(3));
+        let p3 = net.add_place(format!("{scope}_p3"), PlaceRole::Control, Some(scope.clone()), 0, None, loc(4));
+        let pend = net.add_place(format!("{scope}_end"), PlaceRole::ControlEnd, Some(scope.clone()), 0, None, loc(5));
+        for (k, (src, dst)) in [(p0, p1), (p1, p2), (p2, p3)].into_iter().enumerate() {
+            let t = net.add_transition(
+                format!("{scope}_tau_{k}"),
+                ActionLabel::Tau,
+                None,
+                Vec::new(),
+                RwFootprint::default(),
+                loc(6 + k as u32),
+            );
+            net.add_arc(src, t, ArcDir::In, 1);
+            net.add_arc(dst, t, ArcDir::Out, 1);
+        }
+        let td = net.add_transition(
+            format!("{scope}_done"),
+            ActionLabel::Milestone(format!("{scope}_ok")),
+            None,
+            Vec::new(),
+            RwFootprint::default(),
+            loc(10),
+        );
+        net.add_arc(p3, td, ArcDir::In, 1);
+        net.add_arc(pend, td, ArcDir::Out, 1);
+    }
+
+    let full = explore_pn(&net, ExplorationBounds::default());
+    let por = explore_pn_with_por(&net, ExplorationBounds::default(), PorPreservation::Liveness, &BTreeSet::new());
+    assert!(!full.truncated);
+    assert!(!por.truncated);
+    assert!(
+        por.states.len() * 2 < full.states.len(),
+        "expected >2x POR state reduction, got full={} por={}",
+        full.states.len(),
+        por.states.len()
+    );
+    assert_eq!(por.reachable_milestones, full.reachable_milestones);
+
+    let blocks = vec![VerifyBlock {
+        name: Some("por_checks".into()),
+        rules: vec![
+            VerifyRule {
+                id: Some("dl".into()),
+                kind: VerifyRuleKind::DeadlockFree,
+                non_vacuous: true,
+                loc: loc(1),
+            },
+            VerifyRule {
+                id: Some("done".into()),
+                kind: VerifyRuleKind::Completes { targets },
+                non_vacuous: true,
+                loc: loc(2),
+            },
+        ],
+        loc: loc(1),
+    }];
+    let rep_full = verify_pn_obligations(&net, &full, &blocks);
+    let rep_por = verify_pn_obligations(&net, &por, &blocks);
+    assert_eq!(rep_full.overall, Verdict::Pass);
+    assert_eq!(rep_por.overall, Verdict::Pass);
+
+    // Struct-field data dependency: flat field write to "acc.bal" vs guard `acc.bal > 0`
+    // and cross-thread `emitted(ready)` guard dependency.
+    let mut dep_net = PnModule::new("data_and_builtin_deps", [Profile::Pt, Profile::Data]);
+    dep_net.add_var(
+        "acc.bal",
+        Type::BoundedInt { lo: 0, hi: 2 },
+        parse_expr("0").unwrap(),
+        loc(2),
+    );
+    let a0 = dep_net.add_place("a0", PlaceRole::Control, Some("a".into()), 1, None, loc(3));
+    let a1 = dep_net.add_place("a1", PlaceRole::ControlEnd, Some("a".into()), 0, None, loc(4));
+    let b0 = dep_net.add_place("b0", PlaceRole::Control, Some("b".into()), 1, None, loc(5));
+    let b1 = dep_net.add_place("b1", PlaceRole::Control, Some("b".into()), 0, None, loc(6));
+    let b2 = dep_net.add_place("b2", PlaceRole::ControlEnd, Some("b".into()), 0, None, loc(7));
+    let t_write = dep_net.add_transition(
+        "credit",
+        ActionLabel::Tau,
+        None,
+        vec![PnUpdate {
+            target: "acc.bal".into(),
+            expr: parse_expr("1").unwrap(),
+        }],
+        RwFootprint::default(),
+        loc(8),
+    );
+    let t_ready = dep_net.add_transition(
+        "mark_ready",
+        ActionLabel::Milestone("ready".into()),
+        None,
+        Vec::new(),
+        RwFootprint::default(),
+        loc(9),
+    );
+    let t_check = dep_net.add_transition(
+        "consume_ready",
+        ActionLabel::Tau,
+        Some(parse_expr("acc.bal > 0 && emitted(ready)").unwrap()),
+        Vec::new(),
+        RwFootprint::default(),
+        loc(10),
+    );
+    dep_net.add_arc(a0, t_write, ArcDir::In, 1);
+    dep_net.add_arc(a1, t_write, ArcDir::Out, 1);
+    dep_net.add_arc(b0, t_ready, ArcDir::In, 1);
+    dep_net.add_arc(b1, t_ready, ArcDir::Out, 1);
+    dep_net.add_arc(b1, t_check, ArcDir::In, 1);
+    dep_net.add_arc(b2, t_check, ArcDir::Out, 1);
+
+    let g_dep_full = explore_pn(&dep_net, ExplorationBounds::default());
+    let g_dep = explore_pn_with_por(
+        &dep_net,
+        ExplorationBounds::default(),
+        PorPreservation::Liveness,
+        &BTreeSet::new(),
+    );
+    assert!(g_dep.boundary.complete);
+    assert!(g_dep_full.states.iter().any(|s| s.tokens[b2] == 1));
+    assert!(g_dep.states.iter().any(|s| s.tokens[b2] == 1));
+
+    // Faulty update during POR exploration marks soundness boundary incomplete.
+    let mut fault_por = PnModule::new("fault_por", [Profile::Pt, Profile::Data]);
+    fault_por.add_var(
+        "k",
+        Type::BoundedInt { lo: 0, hi: 1 },
+        parse_expr("1").unwrap(),
+        loc(1),
+    );
+    let fp0 = fault_por.add_place("fp0", PlaceRole::Control, None, 1, None, loc(2));
+    let fp1 = fault_por.add_place("fp1", PlaceRole::ControlEnd, None, 0, None, loc(3));
+    let ft = fault_por.add_transition(
+        "bad_inc",
+        ActionLabel::Tau,
+        None,
+        vec![PnUpdate {
+            target: "k".into(),
+            expr: parse_expr("k + 1").unwrap(),
+        }],
+        RwFootprint::default(),
+        loc(4),
+    );
+    fault_por.add_arc(fp0, ft, ArcDir::In, 1);
+    fault_por.add_arc(fp1, ft, ArcDir::Out, 1);
+    let g_fault = explore_pn_with_por(
+        &fault_por,
+        ExplorationBounds::default(),
+        PorPreservation::Safety,
+        &BTreeSet::new(),
+    );
+    assert!(!g_fault.boundary.complete);
+    assert!(g_fault
+        .boundary
+        .reasons
+        .iter()
+        .any(|r| r.kind == "domain_overflow"));
+}
+
+#[test]
+fn reduce_concir_net_eliminates_duplicate_silent_transitions_while_preserving_protected() {
+    let mut net = PnModule::new("reduce_net", [Profile::Pt, Profile::Data]);
+    net.add_var("flag", Type::Bool, parse_expr("true").unwrap(), loc(1));
+    let p0 = net.add_place("p0", PlaceRole::Control, None, 1, None, loc(2));
+    let p1 = net.add_place("p1", PlaceRole::Control, None, 0, None, loc(3));
+    let t_dup_a = net.add_transition("tau_a", ActionLabel::Tau, None, Vec::new(), RwFootprint::default(), loc(4));
+    let t_dup_b = net.add_transition("tau_b", ActionLabel::Tau, None, Vec::new(), RwFootprint::default(), loc(5));
+    let t_guarded = net.add_transition(
+        "tau_guarded",
+        ActionLabel::Tau,
+        Some(parse_expr("flag").unwrap()),
+        Vec::new(),
+        RwFootprint::default(),
+        loc(6),
+    );
+    let t_prot = net.add_transition("tau_prot", ActionLabel::Tau, None, Vec::new(), RwFootprint::default(), loc(7));
+    let t_ms_a = net.add_transition("ms_a", ActionLabel::Milestone("m".into()), None, Vec::new(), RwFootprint::default(), loc(8));
+    let t_ms_b = net.add_transition("ms_b", ActionLabel::Milestone("m".into()), None, Vec::new(), RwFootprint::default(), loc(9));
+    for t in [t_dup_a, t_dup_b, t_guarded, t_prot, t_ms_a, t_ms_b] {
+        net.add_arc(p0, t, ArcDir::In, 1);
+        net.add_arc(p1, t, ArcDir::Out, 1);
+    }
+
+    let (concir, _) = ConcirNet::from_pn_module(&net);
+    let mut extra_t = BTreeSet::new();
+    extra_t.insert(TransitionId(t_prot));
+    let (reduced, out) = reduce_concir_net(&concir, &BTreeSet::new(), &extra_t);
+    assert_eq!(out.removed_transitions, 1);
+    assert_eq!(reduced.net.num_transitions(), 5);
+    assert!(out.transition_map[t_guarded].is_some());
+    assert!(out.transition_map[t_prot].is_some());
+    assert!(out.transition_map[t_ms_a].is_some());
+    assert!(out.transition_map[t_ms_b].is_some());
+    assert!(
+        out.transition_map[t_dup_a].is_some() ^ out.transition_map[t_dup_b].is_some(),
+        "exactly one of the unprotected duplicate silent transitions must be removed"
+    );
+}

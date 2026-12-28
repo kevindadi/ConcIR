@@ -284,7 +284,7 @@ impl ValueEnv for PnValueEnv<'_> {
     }
 }
 
-fn type_contains_variant(ty: &Type, name: &str) -> bool {
+pub(crate) fn type_contains_variant(ty: &Type, name: &str) -> bool {
     match ty {
         Type::Enum { variants } => variants.iter().any(|x| x == name),
         Type::Struct { fields } => fields.values().any(|t| type_contains_variant(t, name)),
@@ -309,7 +309,7 @@ pub fn initial_state(net: &PnModule) -> PnState {
     state
 }
 
-fn default_value_for(ty: &Type) -> Value {
+pub(crate) fn default_value_for(ty: &Type) -> Value {
     match ty {
         Type::Unit => Value::Unit,
         Type::Bool => Value::Bool(false),
@@ -686,7 +686,7 @@ fn try_fire(
     })
 }
 
-fn value_within_type(val: &Value, ty: &Type) -> bool {
+pub(crate) fn value_within_type(val: &Value, ty: &Type) -> bool {
     match (val, ty) {
         (Value::Bool(_), Type::Bool) => true,
         (Value::Int(_), Type::Int) => true,
