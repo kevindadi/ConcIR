@@ -8,6 +8,8 @@ use concir_core::loc::Location;
 use concir_core::ty::Type;
 use concir_core::verdict::SoundnessBoundary;
 use serde::{Deserialize, Serialize};
+use unipn::analysis::{BidirStateGraph, StateGraph};
+use unipn::TransitionId;
 
 use crate::model::{ArcDir, PlaceRole, PnModule, PnTransition, PnVarDecl, Profile};
 
@@ -66,10 +68,14 @@ pub struct ExploredGraph {
     pub states: Vec<PnState>,
     pub edges: Vec<PnEdge>,
     pub out_edges: Vec<Vec<usize>>,
+    pub in_edges: Vec<Vec<usize>>,
     pub parent: Vec<Option<(usize, usize)>>,
+    pub blocked_states: Vec<usize>,
     pub deadlock_states: Vec<usize>,
     pub terminal_states: Vec<usize>,
     pub truncated: bool,
+    /// Sorted, deduplicated indices of unexpanded or partially expanded frontier states.
+    pub truncated_states: Vec<usize>,
     pub boundary: SoundnessBoundary,
     pub reachable_milestones: BTreeSet<String>,
     pub witness_animations: Vec<WitnessAnimation>,
@@ -98,6 +104,88 @@ impl ExploredGraph {
         steps.reverse();
         steps
     }
+}
+
+impl StateGraph for ExploredGraph {
+    type State = PnState;
+    type Action = TransitionId;
+
+    fn state_count(&self) -> usize {
+        self.states.len()
+    }
+
+    fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+
+    fn initial_state(&self) -> usize {
+        0
+    }
+
+    fn state(&self, index: usize) -> Option<&Self::State> {
+        self.states.get(index)
+    }
+
+    fn for_each_out_edge(&self, state: usize, mut f: impl FnMut(usize, Self::Action)) {
+        if let Some(edge_indices) = self.out_edges.get(state) {
+            for &eidx in edge_indices {
+                if let Some(edge) = self.edges.get(eidx) {
+                    f(edge.to, TransitionId(edge.transition));
+                }
+            }
+        }
+    }
+
+    fn blocked_states(&self) -> &[usize] {
+        &self.blocked_states
+    }
+
+    fn truncated_states(&self) -> &[usize] {
+        &self.truncated_states
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    fn trace_to(&self, target: usize) -> Vec<Self::Action> {
+        let mut trace = Vec::new();
+        let mut cur = target;
+        while let Some((prev, tr_idx)) = self.parent.get(cur).copied().flatten() {
+            trace.push(TransitionId(tr_idx));
+            cur = prev;
+        }
+        trace.reverse();
+        trace
+    }
+
+    fn transition_edges(&self) -> Vec<(usize, usize, usize)> {
+        self.edges
+            .iter()
+            .map(|e| (e.from, e.to, e.transition))
+            .collect()
+    }
+}
+
+impl BidirStateGraph for ExploredGraph {
+    fn for_each_in_edge(&self, state: usize, mut f: impl FnMut(usize, Self::Action)) {
+        if let Some(edge_indices) = self.in_edges.get(state) {
+            for &eidx in edge_indices {
+                if let Some(edge) = self.edges.get(eidx) {
+                    f(edge.from, TransitionId(edge.transition));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn state_has_active_control(net: &PnModule, state: &PnState) -> bool {
+    net.places.iter().enumerate().any(|(pi, p)| {
+        matches!(
+            p.role,
+            PlaceRole::Control | PlaceRole::Wait | PlaceRole::Reacquire
+        ) && state.tokens.get(pi).copied().unwrap_or(0) > 0
+    })
 }
 
 /// Evaluation environment exposing `PnState` vars (with `root.field` struct synthesis),
@@ -293,9 +381,12 @@ pub fn explore_pn(net: &PnModule, bounds: ExplorationBounds) -> ExploredGraph {
     let mut depths: Vec<usize> = Vec::new();
     let mut edges: Vec<PnEdge> = Vec::new();
     let mut out_edges: Vec<Vec<usize>> = Vec::new();
+    let mut in_edges: Vec<Vec<usize>> = Vec::new();
     let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut blocked_states = Vec::new();
     let mut deadlock_states = Vec::new();
     let mut terminal_states = Vec::new();
+    let mut truncated_states = Vec::new();
     let mut reachable_milestones = BTreeSet::new();
     let mut witness_state_for_ms: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut truncated = false;
@@ -305,12 +396,14 @@ pub fn explore_pn(net: &PnModule, bounds: ExplorationBounds) -> ExploredGraph {
     parent.push(None);
     depths.push(0);
     out_edges.push(Vec::new());
+    in_edges.push(Vec::new());
     queue.push_back(0);
 
     while let Some(sidx) = queue.pop_front() {
         let depth = depths[sidx];
         if depth >= bounds.max_depth {
             truncated = true;
+            truncated_states.push(sidx);
             boundary.push_reason(
                 "state_space_truncated",
                 format!("reached max_depth={} at state {sidx}", bounds.max_depth),
@@ -340,6 +433,7 @@ pub fn explore_pn(net: &PnModule, bounds: ExplorationBounds) -> ExploredGraph {
             } else {
                 if states.len() >= bounds.max_states {
                     truncated = true;
+                    truncated_states.push(sidx);
                     boundary.push_reason(
                         "state_space_truncated",
                         format!("reached max_states={}", bounds.max_states),
@@ -353,6 +447,7 @@ pub fn explore_pn(net: &PnModule, bounds: ExplorationBounds) -> ExploredGraph {
                 parent.push(Some((sidx, ti)));
                 depths.push(depth + 1);
                 out_edges.push(Vec::new());
+                in_edges.push(Vec::new());
                 queue.push_back(id);
                 id
             };
@@ -367,22 +462,21 @@ pub fn explore_pn(net: &PnModule, bounds: ExplorationBounds) -> ExploredGraph {
                 transition: ti,
             });
             out_edges[sidx].push(eidx);
+            in_edges[next_idx].push(eidx);
         }
 
         if !enabled_any {
-            let has_active_control = net.places.iter().enumerate().any(|(pi, p)| {
-                matches!(
-                    p.role,
-                    PlaceRole::Control | PlaceRole::Wait | PlaceRole::Reacquire
-                ) && cur_state.tokens.get(pi).copied().unwrap_or(0) > 0
-            });
-            if has_active_control {
+            blocked_states.push(sidx);
+            if state_has_active_control(net, &cur_state) {
                 deadlock_states.push(sidx);
             } else {
                 terminal_states.push(sidx);
             }
         }
     }
+
+    truncated_states.sort_unstable();
+    truncated_states.dedup();
 
     let witness_animations = witness_state_for_ms
         .into_iter()
@@ -405,17 +499,20 @@ pub fn explore_pn(net: &PnModule, bounds: ExplorationBounds) -> ExploredGraph {
         states,
         edges,
         out_edges,
+        in_edges,
         parent,
+        blocked_states,
         deadlock_states,
         terminal_states,
         truncated,
+        truncated_states,
         boundary,
         reachable_milestones,
         witness_animations,
     }
 }
 
-fn make_witness_step(tr: &PnTransition) -> WitnessStep {
+pub(crate) fn make_witness_step(tr: &PnTransition) -> WitnessStep {
     WitnessStep {
         transition_id: tr.id,
         transition_name: tr.name.clone(),
