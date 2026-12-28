@@ -38,64 +38,108 @@ pub fn run_smt2(smt2: &str, solver: SolverKind) -> (String, SolverStatus) {
 
     let mut last_err = String::from("no SMT solver configured");
     for &(bin, args) in candidates {
-        let mut child = match Command::new(bin)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let (status, used_ok) = exec_once(bin, args, smt2);
+        if !used_ok
+            && let SolverStatus::Unavailable { reason } = status
         {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = format!("failed spawning '{bin}': {e}");
-                continue;
-            }
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(smt2.as_bytes());
+            last_err = reason;
+            continue;
         }
-        let output = match child.wait_with_output() {
-            Ok(o) => o,
-            Err(e) => {
-                return (
-                    bin.to_string(),
-                    SolverStatus::Unknown {
-                        reason: format!("solver '{bin}' wait failed: {e}"),
-                    },
-                );
+        if let SolverStatus::Sat { model } = &status
+            && model.is_empty()
+            && !smt2.contains("(get-model)")
+        {
+            let mut with_model = smt2.to_string();
+            with_model.push_str("(get-model)\n");
+            let (m_status, _) = exec_once(bin, args, &with_model);
+            if let SolverStatus::Sat { model } = m_status {
+                return (bin.to_string(), SolverStatus::Sat { model });
             }
-        };
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let mut lines = stdout.lines();
-        let first = lines.next().unwrap_or("").trim();
-        return match first {
-            "unsat" => (bin.to_string(), SolverStatus::Unsat),
-            "sat" => {
-                let model = lines.collect::<Vec<_>>().join("\n").trim().to_string();
-                (bin.to_string(), SolverStatus::Sat { model })
-            }
-            "unknown" => (
-                bin.to_string(),
-                SolverStatus::Unknown {
-                    reason: if stderr.is_empty() {
-                        "solver returned unknown".into()
-                    } else {
-                        stderr
-                    },
-                },
-            ),
-            other => (
-                bin.to_string(),
-                SolverStatus::Unknown {
-                    reason: format!("unexpected solver output '{other}' stderr='{stderr}'"),
-                },
-            ),
-        };
+        }
+        return (bin.to_string(), status);
     }
 
     (
         "none".to_string(),
         SolverStatus::Unavailable { reason: last_err },
     )
+}
+
+fn exec_once(bin: &str, args: &[&str], smt2: &str) -> (SolverStatus, bool) {
+    let mut child = match Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                SolverStatus::Unavailable {
+                    reason: format!("failed spawning '{bin}': {e}"),
+                },
+                false,
+            );
+        }
+    };
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        let bytes = smt2.as_bytes().to_vec();
+        std::thread::scope(|s| {
+            let handle = s.spawn(move || stdin.write_all(&bytes));
+            let out = child.wait_with_output();
+            let wr = handle.join().unwrap_or_else(|_| {
+                Err(std::io::Error::other("stdin writer thread panicked"))
+            });
+            (wr, out)
+        })
+    } else {
+        (Ok(()), child.wait_with_output())
+    };
+    let (wr, output_res) = write_res;
+    let output = match output_res {
+        Ok(o) => o,
+        Err(e) => {
+            return (
+                SolverStatus::Unknown {
+                    reason: format!("solver '{bin}' wait failed: {e}"),
+                },
+                true,
+            );
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if let Err(e) = wr {
+        return (
+            SolverStatus::Unknown {
+                reason: format!("failed writing SMT query to '{bin}': {e}; stderr='{stderr}'"),
+            },
+            true,
+        );
+    }
+    let mut lines = stdout.lines();
+    let first = lines.next().unwrap_or("").trim();
+    let status = match first {
+        "unsat" if output.status.success() => SolverStatus::Unsat,
+        "unsat" if smt2.contains("(get-model)") => SolverStatus::Unsat,
+        "sat" => {
+            let model = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+            SolverStatus::Sat { model }
+        }
+        "unknown" => SolverStatus::Unknown {
+            reason: if stderr.is_empty() {
+                "solver returned unknown".into()
+            } else {
+                stderr
+            },
+        },
+        other => SolverStatus::Unknown {
+            reason: format!(
+                "unexpected solver output '{other}' exit={:?} stderr='{stderr}'",
+                output.status.code()
+            ),
+        },
+    };
+    (status, true)
 }
