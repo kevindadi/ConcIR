@@ -2,7 +2,7 @@
 //!
 //! Preserves `if`/`else` branch conditions in `CsTerminator::Branch`, substitutes symbolic
 //! pre-state variables (`pre(lock.field)`), and emits maximal nested critical sections so
-//! `concir-smt` can prove `conserves`, `bounds`, `monotonic`, and `invariant` before codegen.
+//! `concir-smt` can prove `conserves`, `bounds`, `monotonic`, and `invariant` before implementation.
 
 use std::collections::BTreeMap;
 

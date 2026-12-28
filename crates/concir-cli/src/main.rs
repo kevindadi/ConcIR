@@ -1,10 +1,10 @@
 //! Unified `concir` CLI binary exposing deterministic verification, export,
-//! repair, requirement-diff, codegen, and Rust MIR analysis commands.
+//! repair, requirement-diff, agent-prompt emission, and Rust MIR analysis commands.
 //!
 //! # Workflows
 //!
 //! - **Track A (Code-First)**: `concir analyze-crate <crate_dir> --contract <verify.cir> --require-init --solver auto`
-//! - **Track B (Plan-First)**: `check` -> `verify-req` -> `verify-design` -> `codegen` -> `verify-refinement`
+//! - **Track B (Plan-First)**: `check` -> `verify-req` -> `verify-design` -> `prompt` -> agent writes Rust -> `verify-refinement`
 //!
 //! # Commands (17 Total)
 //!
@@ -22,7 +22,7 @@
 //! | Repair | `advise` | Compress failure JSON into `concir-repair-advice/2` (JSON/Markdown) |
 //! | Repair | `validate-patch` | Run 4-gate requirement-preservation acceptance funnel |
 //! | Repair | `diff-requirements` | Classify spec diffs as `Preserved`/`Strengthened`/`Weakened`/`Dropped` |
-//! | Code & MIR | `codegen` | Emit `#![forbid(unsafe_code)]` Anchor Safe Rust and `provenance_map.json` |
+//! | Code & MIR | `prompt` | Emit `concir-agent-prompt/1` Markdown/JSON implementation contract for coding agents |
 //! | Code & MIR | `analyze-crate` | Track A Rust MIR audit (`O1`/`O3`/`await`/`TOCTOU`/boundary/SMT) |
 //! | Code & MIR | `verify-refinement` | Track B Stage 4 code-to-design refinement (`O1+O2+O3+SMT`) |
 //! | Integration | `bench` | Run Requirement->Net and Code->Net correspondence benchmark suites |
@@ -31,7 +31,7 @@
 //! # Wire Schemas
 //!
 //! `unipn-ir/1`, `unipn-model/3`, `sarif/2.1.0`, `concir-ir/2`, `concir-bench/1`, `concir-repair-advice/2`, `concir-patch/1`,
-//! `concir-provenance/2`, and `concir-mcp-manifest/2`.
+//! `concir-agent-prompt/1`, and `concir-mcp-manifest/2`.
 //!
 //! # Exit Codes
 //!
@@ -74,7 +74,7 @@ fn print_usage() {
            advise <report.json> --baseline <base.cir> [--format json|markdown]\n\
            validate-patch --baseline <base.cir> --candidate <cand.cir> [--freeze <task>]\n\
            diff-requirements <old.cir> <new.cir>\n\
-           codegen <file.cir> --out <dir>\n\
+           prompt <file.cir> [--format markdown|json] [--out <path>] [--crate-dir <dir>]\n\
            analyze-crate <crate_dir> [--contract <verify.cir>] [--require-init] [--solver auto|z3|cvc5] [--format json|sarif]\n\
            verify-refinement --spec <design.cir> --crate-dir <dir> [--solver auto|z3|cvc5] [--format json|sarif]\n\
            bench [--suite req|code|all] [--format json|markdown] [--solver auto|z3|cvc5] [--root <dir>]\n\

@@ -4,7 +4,7 @@
 //!
 //! ConcIR separates three concerns that must not be conflated:
 //! 1. **Surface language** (`concir-dsl`, `.cir`): concise syntax for humans and LLMs.
-//! 2. **Core behavioral IR** (`concir-core` / `concir-dialects`): typed analysis, SMT, codegen, and repair.
+//! 2. **Core behavioral IR** (`concir-core` / `concir-dialects`): typed analysis, SMT, agent prompt emission, and repair.
 //! 3. **Petri-net interchange bus** (`concir-pn`, `unipn-ir/1`): cross-model verification and refinement.
 //!
 //! Design pillars:
@@ -30,7 +30,7 @@
 //! - [`arena`]: Typed arena identifiers (`Id<T>`) and deterministic structural hashing
 //!   ([`CanonicalHash`]) used for anti-oscillation checks.
 //! - [`ty`]: Unified type system where bounded finite types enter Petri-net state space by default
-//!   and `Type::Opaque` abstracts sequential domain payloads as codegen type holes.
+//!   and `Type::Opaque` abstracts sequential domain payloads as implementation notes.
 //! - [`expr`]: Single unified expression language ([`CoreExpr`]) supporting arithmetic, safe
 //!   checked/saturating ops, logic, field access, conditionals, and verification predicates
 //!   (`pre`, `done`, `held`, `emitted`, `len`).

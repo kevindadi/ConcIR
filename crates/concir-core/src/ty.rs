@@ -2,8 +2,8 @@
 //!
 //! Modeling is type-driven rather than flag-driven (`modeled: bool` is eliminated):
 //! bounded finite types enter the Petri net state space by default, while `Opaque`
-//! type holes are abstracted away in model checking and materialized as placeholder
-//! domain types during Anchor Safe Rust code generation.
+//! fields are abstracted away in model checking and surfaced as domain-data notes
+//! in `concir prompt`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 pub enum Type {
     Unit,
     Bool,
-    /// Unbounded integer (SMT / codegen layer; excluded from finite PN state space).
+    /// Unbounded integer (SMT / implementation layer; excluded from finite PN state space).
     Int,
     BoundedInt {
         lo: i64,

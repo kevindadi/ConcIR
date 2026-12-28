@@ -12,7 +12,7 @@
 
 ### Decision Guidelines
 
-- Prefer running **locally** for quick syntax checks, `cargo check`, narrow single-test iteration, and formatting. Also run `concir-codegen` async `tokio` tests locally (or pass `--exclude concir-codegen` remotely) until `tokio`/`mio` are cached in the remote Cargo registry, because those tests run `cargo check --offline`.
+- Prefer running **locally** for quick syntax checks, `cargo check`, narrow single-test iteration, and formatting.
 - Prefer offloading to **`kevin@192.168.188.1`** for full-workspace builds/tests (`cargo test --workspace`, including Z3-backed `concir-smt`, `concir-repair`, and `concir-cli` suites; `z3` 4.8.15 is installed at `/usr/bin/z3`), `cargo clippy --workspace --all-targets -- -D warnings`, `bench`, `UniPN` `--all-features` test runs, `cargo-fuzz` campaigns, Miri/sanitizers, and parallel stress runs.
 - File synchronization uses native **Mutagen** (`one-way-replica` mode with zstandard compression) paired with **SSH** (and `scp -r` when pulling specific remote artifacts back).
 

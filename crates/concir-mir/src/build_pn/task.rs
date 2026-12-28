@@ -115,6 +115,11 @@ impl PnBuilder<'_> {
                         &mut dummy_inv,
                     );
                 }
+                if let MirTerm::Call { dest: Some(d), .. } = &bb.terminator
+                    && let Some(did) = parse_local_id(d)
+                {
+                    cur_cond.remove(&did);
+                }
             }
             let changed =
                 cond_in.get(&bid) != Some(&new_in) || cond_out.get(&bid) != Some(&cur_cond);
@@ -241,7 +246,8 @@ impl PnBuilder<'_> {
 
             match &bb.terminator {
                 MirTerm::Goto { target } => {
-                    if let Some(&dst) = bb_entry.get(target) {
+                    let target = resolve_const_switch_target(mir_fn, *target, &cur_cond);
+                    if let Some(&dst) = bb_entry.get(&target) {
                         self.connect_tau(logical, cur, dst, Location::Unknown);
                     }
                 }
@@ -263,7 +269,8 @@ impl PnBuilder<'_> {
                     loc,
                     ..
                 } => {
-                    let Some(&dst) = bb_entry.get(target) else {
+                    let target = resolve_const_switch_target(mir_fn, *target, &cur_cond);
+                    let Some(&dst) = bb_entry.get(&target) else {
                         continue;
                     };
                     if let Some(id) = parse_local_id(place)
@@ -301,6 +308,7 @@ impl PnBuilder<'_> {
                         .is_some_and(|id| cas_result_locals.contains(&id));
                     if is_cas_match {
                         for &(_, tb) in targets {
+                            let tb = resolve_const_switch_target(mir_fn, tb, &cur_cond);
                             if !matches!(
                                 mir_fn.blocks.get(&tb).map(|b| &b.terminator),
                                 Some(MirTerm::Unreachable)
@@ -309,10 +317,11 @@ impl PnBuilder<'_> {
                                 self.connect_tau(logical, cur, dst, loc.clone());
                             }
                         }
+                        let ow = resolve_const_switch_target(mir_fn, *otherwise, &cur_cond);
                         if !matches!(
-                            mir_fn.blocks.get(otherwise).map(|b| &b.terminator),
+                            mir_fn.blocks.get(&ow).map(|b| &b.terminator),
                             Some(MirTerm::Unreachable)
-                        ) && let Some(&dst) = bb_entry.get(otherwise)
+                        ) && let Some(&dst) = bb_entry.get(&ow)
                         {
                             self.connect_tau(logical, cur, dst, loc.clone());
                         }
@@ -339,6 +348,7 @@ impl PnBuilder<'_> {
                         .as_ref()
                         .is_some_and(|e| self.expr_is_modeled(e));
                     for &(val, tb) in targets {
+                        let tb = resolve_const_switch_target(mir_fn, tb, &cur_cond);
                         if matches!(
                             mir_fn.blocks.get(&tb).map(|b| &b.terminator),
                             Some(MirTerm::Unreachable)
@@ -380,10 +390,11 @@ impl PnBuilder<'_> {
                             self.net.add_arc(dst, tid, ArcDir::Out, 1);
                         }
                     }
+                    let ow = resolve_const_switch_target(mir_fn, *otherwise, &cur_cond);
                     if !matches!(
-                        mir_fn.blocks.get(otherwise).map(|b| &b.terminator),
+                        mir_fn.blocks.get(&ow).map(|b| &b.terminator),
                         Some(MirTerm::Unreachable)
-                    ) && let Some(&dst) = bb_entry.get(otherwise) {
+                    ) && let Some(&dst) = bb_entry.get(&ow) {
                         let guard = if modeled {
                             cond_expr.as_ref().and_then(|c| {
                                 let mut negs = Vec::new();
@@ -433,7 +444,8 @@ impl PnBuilder<'_> {
                 MirTerm::Assert {
                     target, loc, ..
                 } => {
-                    if let Some(&dst) = bb_entry.get(target) {
+                    let target = resolve_const_switch_target(mir_fn, *target, &cur_cond);
+                    if let Some(&dst) = bb_entry.get(&target) {
                         self.connect_tau(logical, cur, dst, loc.clone());
                     }
                 }
@@ -445,7 +457,11 @@ impl PnBuilder<'_> {
                     loc,
                     ..
                 } => {
-                    let Some(&dst) = bb_entry.get(target) else {
+                    if let Some(did) = dest.as_deref().and_then(parse_local_id) {
+                        cur_cond.remove(&did);
+                    }
+                    let target = resolve_const_switch_target(mir_fn, *target, &cur_cond);
+                    let Some(&dst) = bb_entry.get(&target) else {
                         continue;
                     };
                     self.lower_call(mir_fn, logical, &aliases, &wait_result_locals, cur, dst, dest.as_deref(), func, args, loc);
@@ -993,6 +1009,59 @@ fn step_local_cond_stmt(
     }
 }
 
+/// Follow statement-free `Goto` / constant-boolean-or-int `SwitchInt` blocks
+/// (e.g., Rust MIR drop-flag checks after a conditional move of a lock guard).
+/// Returns `start_bb` unchanged unless a constant `SwitchInt` actually resolves.
+fn resolve_const_switch_target(
+    mir_fn: &MirFn,
+    start_bb: u32,
+    cur_cond: &BTreeMap<u32, CoreExpr>,
+) -> u32 {
+    let mut resolved = start_bb;
+    let mut probe = start_bb;
+    let mut visited = BTreeSet::new();
+    while visited.insert(probe) {
+        let Some(bb) = mir_fn.blocks.get(&probe) else {
+            break;
+        };
+        if bb.is_cleanup || !bb.stmts.iter().all(|s| matches!(s, MirStmt::Other { .. })) {
+            break;
+        }
+        match &bb.terminator {
+            MirTerm::Goto { target } => {
+                probe = *target;
+            }
+            MirTerm::SwitchInt {
+                discr,
+                targets,
+                otherwise,
+                ..
+            } => {
+                let Some(id) = parse_local_id(discr) else {
+                    break;
+                };
+                let const_val = match cur_cond.get(&id) {
+                    Some(CoreExpr::Lit(Literal::Bool(b))) => Some(u128::from(*b)),
+                    Some(CoreExpr::Lit(Literal::Int(n))) => u128::try_from(*n).ok(),
+                    _ => None,
+                };
+                let Some(v) = const_val else {
+                    break;
+                };
+                let next = targets
+                    .iter()
+                    .find(|(tv, _)| *tv == v)
+                    .map(|(_, tb)| *tb)
+                    .unwrap_or(*otherwise);
+                resolved = next;
+                probe = next;
+            }
+            _ => break,
+        }
+    }
+    resolved
+}
+
 pub(super) fn outer_arm_spawn_info(
     outer: &MirFn,
     start: u32,
@@ -1013,6 +1082,8 @@ pub(super) fn outer_arm_spawn_info(
                 cur = (*target)?;
             }
             MirTerm::Goto { target } => cur = *target,
+            MirTerm::Drop { target, .. } => cur = (*target)?,
+            MirTerm::Assert { target, .. } => cur = *target,
             _ => return Some((false, None)),
         }
     }

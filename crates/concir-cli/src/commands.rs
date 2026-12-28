@@ -4,13 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use concir_codegen::{emit_anchor_crate, write_crate_to_dir};
 use concir_core::interfaces::DialectVerifier;
 use concir_core::loc::FileId;
 use concir_core::verdict::{Severity, Verdict, VerifyReport};
 use concir_dialects::{diff_requirements, ConcUnit};
 use concir_dsl::{format_unit, parse_str};
-use concir_passes::{extract_design_cs, lower_design_to_pn, lower_req_to_pn};
+use concir_passes::{
+    emit_agent_prompt, extract_design_cs, lower_design_to_pn, lower_req_to_pn,
+    write_prompt_artifacts,
+};
 use concir_pn::{
     check_pn_refinement, explore_pn, export_dot, export_external, strip_to_pt_profile,
     verify_pn_obligations, AlphabetFilter, ExplorationBounds, ExternalFormat, RefinementConfig,
@@ -32,7 +34,7 @@ pub fn dispatch(cmd: &str, args: &[String]) -> u8 {
         "advise" => crate::code_commands::cmd_advise(args),
         "validate-patch" => cmd_validate_patch(args),
         "diff-requirements" => cmd_diff_requirements(args),
-        "codegen" => cmd_codegen(args),
+        "prompt" => cmd_prompt(args),
         "analyze-crate" => crate::code_commands::cmd_analyze_crate(args),
         "verify-refinement" => crate::code_commands::cmd_verify_refinement(args),
         "bench" => crate::code_commands::cmd_bench(args),
@@ -581,8 +583,8 @@ fn cmd_diff_requirements(args: &[String]) -> u8 {
     if rep.preservation_safe { 0 } else { 1 }
 }
 
-fn cmd_codegen(args: &[String]) -> u8 {
-    let parsed = match parse_args(args, &["--out"], &[], &[]) {
+fn cmd_prompt(args: &[String]) -> u8 {
+    let parsed = match parse_args(args, &["--format", "--out", "--crate-dir"], &[], &[]) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
@@ -590,31 +592,37 @@ fn cmd_codegen(args: &[String]) -> u8 {
         }
     };
     if parsed.positionals.len() != 1 {
-        eprintln!("usage: concir codegen <file.cir> --out <dir>");
+        eprintln!("usage: concir prompt <file.cir> [--format markdown|json] [--out <path>] [--crate-dir <dir>]");
         return 2;
     }
-    let Some(out_dir) = parsed.get("--out") else {
-        eprintln!("usage: concir codegen <file.cir> --out <dir>");
+    let format = parsed.get("--format").unwrap_or("markdown");
+    if !matches!(format, "markdown" | "json") {
+        eprintln!("unsupported prompt format '{format}' (expected 'markdown' or 'json')");
         return 2;
-    };
+    }
     let Ok(unit) = load_unit(&parsed.positionals[0]) else {
         return 2;
     };
     if has_dialect_errors(&unit).is_err() {
         return 2;
     }
-    let Some(design) = unit.designs.first() else {
-        eprintln!("no design block found");
-        return 2;
+    let prompt = match emit_agent_prompt(&unit, Some(&parsed.positionals[0]), parsed.get("--crate-dir")) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
     };
-    let generated = emit_anchor_crate(design);
-    if let Err(e) = write_crate_to_dir(&generated, Path::new(out_dir)) {
-        eprintln!("failed writing generated crate: {e}");
+    if let Some(out) = parsed.get("--out")
+        && let Err(e) = write_prompt_artifacts(&prompt, Path::new(out))
+    {
+        eprintln!("failed writing prompt artifacts: {e}");
         return 2;
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&generated.provenance).unwrap_or_default()
-    );
+    if format == "json" {
+        println!("{}", serde_json::to_string_pretty(&prompt).unwrap_or_default());
+    } else {
+        print!("{}", prompt.markdown);
+    }
     0
 }
