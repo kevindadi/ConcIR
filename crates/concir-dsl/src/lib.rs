@@ -12,8 +12,8 @@
 //! - Bounded finite types (`Bool`, `lo..=hi`, `enum`, bounded `struct`, bounded arrays) enter
 //!   the Petri-net state space automatically without a manual `modeled` flag.
 //! - `opaque("description")` abstracts sequential domain payloads out of model checking and
-//!   emits `TypeHole_*` placeholders during Anchor Safe Rust codegen.
-//! - Unbounded `Int` participates in SMT and codegen while remaining outside finite PN exploration.
+//!   surfaces them as domain-data notes inside `concir prompt`.
+//! - Unbounded `Int` participates in SMT and implementation contracts while remaining outside finite PN exploration.
 //!
 //! # Complexity Eliminated Structurally
 //!

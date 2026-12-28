@@ -543,6 +543,10 @@ impl PnBuilder<'_> {
                                 break;
                             }
                         }
+                        MirTerm::Drop {
+                            target: Some(t), ..
+                        } => cur_bb = *t,
+                        MirTerm::Assert { target, .. } => cur_bb = *target,
                         _ => break,
                     }
                 }

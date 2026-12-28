@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use concir_codegen::{emit_anchor_crate, write_crate_to_dir};
 use concir_core::loc::FileId;
 use concir_core::verdict::Verdict;
 use concir_dialects::cs::ExitKind;
@@ -59,7 +58,7 @@ pub fn run_code_to_net_suite(root: &Path, solver: SolverKind) -> Result<Vec<Code
     let mut entries = Vec::with_capacity(14);
 
     for file in SYNC_BENCHMARKS {
-        entries.push(run_track_b_anchor(root, file, solver)?);
+        entries.push(run_track_b_handwritten(root, file, solver)?);
     }
     entries.push(run_track_a_case(
         root,
@@ -164,31 +163,33 @@ fn verdict_tag(v: &Verdict) -> &'static str {
     }
 }
 
-fn run_track_b_anchor(
+fn copy_fixture_crate(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst_dir.join("src"))
+        .map_err(|e| format!("failed creating fixture dir '{}': {e}", dst_dir.display()))?;
+    fs::copy(src_dir.join("Cargo.toml"), dst_dir.join("Cargo.toml"))
+        .map_err(|e| format!("failed copying Cargo.toml from '{}': {e}", src_dir.display()))?;
+    fs::copy(src_dir.join("src/lib.rs"), dst_dir.join("src/lib.rs"))
+        .map_err(|e| format!("failed copying src/lib.rs from '{}': {e}", src_dir.display()))?;
+    Ok(())
+}
+
+fn run_track_b_handwritten(
     root: &Path,
     file: &str,
     solver: SolverKind,
 ) -> Result<CodeToNetEntry, String> {
     let start = Instant::now();
-    let rel = format!("examples/{file}");
-    let src = fs::read_to_string(root.join(&rel))
-        .map_err(|e| format!("failed reading '{rel}': {e}"))?;
+    let id = file.trim_end_matches(".cir");
+    let spec_rel = format!("examples/{file}");
+    let crate_rel = format!("benchmarks/code_to_net/{id}");
+    let src = fs::read_to_string(root.join(&spec_rel))
+        .map_err(|e| format!("failed reading '{spec_rel}': {e}"))?;
     let unit = parse_str(&src, FileId(0))
-        .map_err(|d| format!("failed parsing '{rel}': {d:?}"))?;
-    let design = unit
-        .designs
-        .first()
-        .ok_or_else(|| format!("no design block in '{rel}'"))?;
-    let generated = emit_anchor_crate(design);
-    let dir = temp_crate_dir(&file.replace('.', "_"))?;
-    write_crate_to_dir(&generated, &dir)
-        .map_err(|e| format!("failed writing Anchor crate for '{rel}': {e}"))?;
+        .map_err(|d| format!("failed parsing '{spec_rel}': {d:?}"))?;
+    let crate_dir = root.join(&crate_rel);
 
-    let mir = extract_crate_mir(&dir);
-    let rep = verify_code_refinement(&unit, &dir, solver);
-    let _ = fs::remove_dir_all(&dir);
-    let mir = mir?;
-    let rep = rep?;
+    let mir = extract_crate_mir(&crate_dir)?;
+    let rep = verify_code_refinement(&unit, &crate_dir, solver)?;
 
     let inv = analyze_structural_invariants(&mir.impl_net, 100_000);
     let (model, _) = to_universal_model(&mir.impl_net);
@@ -213,9 +214,9 @@ fn run_track_b_anchor(
     );
 
     Ok(CodeToNetEntry {
-        id: file.trim_end_matches(".cir").to_string(),
-        source: format!("codegen:{rel}"),
-        track: "track_b_anchor".to_string(),
+        id: id.to_string(),
+        source: crate_rel,
+        track: "track_b_handwritten".to_string(),
         expected: "pass_stage4_and_codecs".to_string(),
         actual,
         matched,
@@ -248,13 +249,8 @@ fn run_defect_o1(root: &Path, solver: SolverKind) -> Result<CodeToNetEntry, Stri
     let src = fs::read_to_string(root.join("examples/account_transfer.cir"))
         .map_err(|e| format!("failed reading account_transfer.cir: {e}"))?;
     let unit = parse_str(&src, FileId(0)).map_err(|d| format!("parse error: {d:?}"))?;
-    let design = unit
-        .designs
-        .first()
-        .ok_or_else(|| "no design block in account_transfer.cir".to_string())?;
-    let generated = emit_anchor_crate(design);
     let dir = temp_crate_dir("defect_o1")?;
-    write_crate_to_dir(&generated, &dir).map_err(|e| format!("write error: {e}"))?;
+    copy_fixture_crate(&root.join("benchmarks/code_to_net/account_transfer"), &dir)?;
     let lib_rs = fs::read_to_string(dir.join("src/lib.rs"))
         .map_err(|e| format!("read lib.rs error: {e}"))?;
     let mutated = lib_rs.replace(
@@ -320,13 +316,8 @@ fn run_defect_o2(root: &Path, solver: SolverKind) -> Result<CodeToNetEntry, Stri
     let src = fs::read_to_string(root.join("examples/task_handoff.cir"))
         .map_err(|e| format!("failed reading task_handoff.cir: {e}"))?;
     let unit = parse_str(&src, FileId(0)).map_err(|d| format!("parse error: {d:?}"))?;
-    let design = unit
-        .designs
-        .first()
-        .ok_or_else(|| "no design block in task_handoff.cir".to_string())?;
-    let generated = emit_anchor_crate(design);
     let dir = temp_crate_dir("defect_o2")?;
-    write_crate_to_dir(&generated, &dir).map_err(|e| format!("write error: {e}"))?;
+    copy_fixture_crate(&root.join("benchmarks/code_to_net/task_handoff"), &dir)?;
     let lib_rs = fs::read_to_string(dir.join("src/lib.rs"))
         .map_err(|e| format!("read lib.rs error: {e}"))?;
     let mutated = lib_rs.replace("let _ = shared.jobs_tx.send(1);", "");

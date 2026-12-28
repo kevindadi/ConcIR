@@ -463,7 +463,7 @@ pub fn cmd_mcp_schema(args: &[String]) -> u8 {
             "concir-bench/1",
             "concir-repair-advice/2",
             "concir-patch/1",
-            "concir-provenance/2"
+            "concir-agent-prompt/1"
         ],
         "tools": [
             { "name": "fmt", "args": ["<file.cir>"], "description": "Format .cir source canonically." },
@@ -478,7 +478,7 @@ pub fn cmd_mcp_schema(args: &[String]) -> u8 {
             { "name": "advise", "args": ["<report.json>", "--baseline <base.cir>", "--format json|markdown"], "description": "Compress failure reports into concir-repair-advice/2." },
             { "name": "validate-patch", "args": ["--baseline <base.cir>", "--candidate <cand.cir>", "--freeze <task>"], "description": "Run 4-gate requirement-preservation acceptance funnel." },
             { "name": "diff-requirements", "args": ["<old.cir>", "<new.cir>"], "description": "Classify spec/verify differences as Preserved|Strengthened|Weakened|Dropped." },
-            { "name": "codegen", "args": ["<file.cir>", "--out <dir>"], "description": "Emit #![forbid(unsafe_code)] Anchor Safe Rust crate and provenance_map.json." },
+            { "name": "prompt", "args": ["<file.cir>", "--format markdown|json", "--out <path>", "--crate-dir <dir>"], "description": "Emit concir-agent-prompt/1 Markdown/JSON implementation contract for coding agents." },
             { "name": "analyze-crate", "args": ["<crate_dir>", "--contract <verify.cir>", "--require-init", "--solver auto|z3|cvc5", "--format json|sarif"], "description": "Track A standalone Rust MIR audit (O1/O3/await/TOCTOU/boundary/SMT)." },
             { "name": "verify-refinement", "args": ["--spec <design.cir>", "--crate-dir <dir>", "--solver auto|z3|cvc5", "--format json|sarif"], "description": "Track B Stage 4 code-to-design stuttering refinement (O1+O2+O3+SMT)." },
             { "name": "bench", "args": ["--suite req|code|all", "--format json|markdown", "--solver auto|z3|cvc5", "--root <dir>"], "description": "Run Requirement->Net and Code->Net correspondence benchmark suites." },

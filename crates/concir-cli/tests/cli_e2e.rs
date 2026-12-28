@@ -84,15 +84,33 @@ fn cli_v2_end_to_end_commands() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
 
-    // 7. codegen -> 0
-    let gen_dir = tmp.join("generated");
+    // 7. prompt -> 0 (JSON contract + directory bundle)
+    let prompt_json_out = Command::new(bin_path())
+        .args(["prompt", &at, "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        prompt_json_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&prompt_json_out.stderr)
+    );
+    let prompt_json: serde_json::Value = serde_json::from_slice(&prompt_json_out.stdout).unwrap();
+    assert_eq!(prompt_json["schema"], "concir-agent-prompt/1");
+    assert!(prompt_json["lock_order"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["outer"] == "acct_a" && e["inner"] == "acct_b"));
+
+    let prompt_dir = tmp.join("prompt_bundle");
     let out = Command::new(bin_path())
-        .args(["codegen", &at, "--out", gen_dir.to_str().unwrap()])
+        .args(["prompt", &at, "--out", prompt_dir.to_str().unwrap()])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
-    assert!(gen_dir.join("src/lib.rs").exists());
-    assert!(gen_dir.join("provenance_map.json").exists());
+    assert!(prompt_dir.join("AGENT_PROMPT.md").exists());
+    assert!(prompt_dir.join("contract.json").exists());
 
     // 8. lower -> 0
     let out = Command::new(bin_path())
@@ -106,14 +124,20 @@ fn cli_v2_end_to_end_commands() {
     assert!(low_json["pn_design"].is_object());
     assert!(low_json["cs"].is_object());
 
-    // 9. verify-refinement on generated Anchor crate -> 0
+    // 9. verify-refinement on handwritten benchmark crate -> 0
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("benchmarks")
+        .join("code_to_net")
+        .join("account_transfer");
     let out = Command::new(bin_path())
         .args([
             "verify-refinement",
             "--spec",
             &at,
             "--crate-dir",
-            gen_dir.to_str().unwrap(),
+            fixture_dir.to_str().unwrap(),
             "--solver",
             "z3",
         ])

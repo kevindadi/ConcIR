@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use concir_codegen::{emit_anchor_crate, write_crate_to_dir};
 use concir_core::loc::FileId;
 use concir_core::verdict::Verdict;
 use concir_dialects::cs::ExitKind;
@@ -45,6 +44,24 @@ fn write_temp_crate(tag: &str, lib_rs: &str) -> PathBuf {
     dir
 }
 
+fn fixture_dir(id: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("benchmarks")
+        .join("code_to_net")
+        .join(id)
+}
+
+fn copy_fixture(id: &str, tag: &str) -> PathBuf {
+    let src = fixture_dir(id);
+    let dst = tmp_dir(tag);
+    fs::create_dir_all(dst.join("src")).unwrap();
+    fs::copy(src.join("Cargo.toml"), dst.join("Cargo.toml")).unwrap();
+    fs::copy(src.join("src/lib.rs"), dst.join("src/lib.rs")).unwrap();
+    dst
+}
+
 #[test]
 fn track_b_stage4_all_six_benchmarks_pass_refinement_and_smt() {
     let benches = [
@@ -58,13 +75,10 @@ fn track_b_stage4_all_six_benchmarks_pass_refinement_and_smt() {
     let mut failures = Vec::new();
     for name in benches {
         let unit = load_example(name);
-        let generated = emit_anchor_crate(&unit.designs[0]);
-        let dir = tmp_dir(&name.replace('.', "_"));
-        write_crate_to_dir(&generated, &dir).unwrap();
+        let dir = fixture_dir(name.trim_end_matches(".cir"));
 
         let rep = verify_code_refinement(&unit, &dir, SolverKind::Auto)
             .unwrap_or_else(|e| panic!("{name} failed MIR refinement: {e}"));
-        let _ = fs::remove_dir_all(&dir);
 
         if rep.overall != Verdict::Pass {
             failures.push(format!(
@@ -87,14 +101,11 @@ fn track_b_stage4_all_six_benchmarks_pass_refinement_and_smt() {
 #[test]
 fn adversarial_code_defect_suite_routes_all_fault_classes() {
     let unit = load_example("account_transfer.cir");
-    let generated = emit_anchor_crate(&unit.designs[0]);
-    let base_dir = tmp_dir("adv_base");
-    write_crate_to_dir(&generated, &base_dir).unwrap();
+    let base_dir = copy_fixture("account_transfer", "adv_base");
     let base_lib = fs::read_to_string(base_dir.join("src/lib.rs")).unwrap();
 
     // 1. O1 hole purity violation
-    let o1_dir = tmp_dir("adv_o1");
-    write_crate_to_dir(&generated, &o1_dir).unwrap();
+    let o1_dir = copy_fixture("account_transfer", "adv_o1");
     let o1_lib = base_lib.replace(
         "// @hole_begin(apply_ab: debit A and credit B atomically)",
         "// @hole_begin(apply_ab: debit A and credit B atomically)\n            let _extra = shared.acct_a.lock();",
@@ -108,11 +119,10 @@ fn adversarial_code_defect_suite_routes_all_fault_classes() {
     let _ = fs::remove_dir_all(&o1_dir);
 
     // 2. Frozen protocol tampering caught by validate_rust_hole_patch
-    let tamper_dir = tmp_dir("adv_tamper");
-    write_crate_to_dir(&generated, &tamper_dir).unwrap();
+    let tamper_dir = copy_fixture("account_transfer", "adv_tamper");
     let tampered = base_lib.replace(
-        "let mut __g_acct_a = shared.acct_a.lock().unwrap();\n        {\n            let mut __g_acct_b = shared.acct_b.lock().unwrap();",
-        "let mut __g_acct_a = shared.acct_a.lock().unwrap();\n        {\n            let mut __g_acct_b = shared.acct_b.lock().unwrap(); // tampered",
+        "let mut a = shared.acct_a.lock().unwrap();\n    let mut b = shared.acct_b.lock().unwrap();",
+        "let mut a = shared.acct_a.lock().unwrap();\n    let mut b = shared.acct_b.lock().unwrap(); // tampered",
     );
     fs::write(tamper_dir.join("src/lib.rs"), &tampered).unwrap();
     let rep = validate_rust_hole_patch(&unit, &base_dir, &tamper_dir, "apply_ab", SolverKind::Auto).unwrap();
@@ -122,9 +132,7 @@ fn adversarial_code_defect_suite_routes_all_fault_classes() {
 
     // 3. O2 sync mismatch -> routed to Loop2DesignEscalation
     let handoff = load_example("task_handoff.cir");
-    let h_gen = emit_anchor_crate(&handoff.designs[0]);
-    let o2_dir = tmp_dir("adv_o2");
-    write_crate_to_dir(&h_gen, &o2_dir).unwrap();
+    let o2_dir = copy_fixture("task_handoff", "adv_o2");
     let h_lib = fs::read_to_string(o2_dir.join("src/lib.rs")).unwrap();
     let broken_h = h_lib.replace("let _ = shared.jobs_tx.send(1);", "");
     fs::write(o2_dir.join("src/lib.rs"), &broken_h).unwrap();
@@ -345,23 +353,13 @@ fn main() {
         ),
     ];
 
-    for (file, driver, tag) in cases {
-        let unit = load_example(file);
-        let generated = emit_anchor_crate(&unit.designs[0]);
+    for (_file, driver, tag) in cases {
+        let lib = fs::read_to_string(fixture_dir(tag).join("src/lib.rs")).unwrap();
         let dir = tmp_dir(&format!("diff_{tag}"));
-        write_crate_to_dir(&generated, &dir).unwrap();
-        let lib = fs::read_to_string(dir.join("src/lib.rs")).unwrap();
         let combined = format!("pub mod anchor_mod {{\n{lib}\n}}\n{driver}\n");
         let main_rs = dir.join("runner.rs");
         let exe_path = dir.join("runner.exe");
-        // Put optional domain module in scope when needed.
-        let src_with_dom = if dir.join("src/domain.rs").exists() {
-            let dom = fs::read_to_string(dir.join("src/domain.rs")).unwrap();
-            combined.replace("pub mod domain;", &format!("pub mod domain {{\n{dom}\n}}"))
-        } else {
-            combined
-        };
-        fs::write(&main_rs, src_with_dom).unwrap();
+        fs::write(&main_rs, combined).unwrap();
 
         let compile = Command::new("rustc")
             .args(["--edition", "2024", "-A", "warnings"])

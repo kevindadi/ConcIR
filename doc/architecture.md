@@ -26,7 +26,7 @@ flowchart TB
     end
 
     subgraph CODE["Bidirectional Code Boundary"]
-        RUST_CG["Anchor Safe Rust Codegen (Guarded_*, TypeHole, @fn_begin)"]
+        PROMPT_EMIT["Agent Implementation Prompt & Contract (concir prompt)"]
         MIR_EX["concir-mir (rustc --emit=mir extractor)"]
     end
 
@@ -47,7 +47,8 @@ flowchart TB
     D_CONC -->|"LowerConcToScf"| D_SCF
     D_CONC -->|"ExtractDesignCs"| D_CS
     D_SCF -->|"LowerScfToPn"| D_PN
-    D_CONC -->|"EmitAnchorRust"| RUST_CG
+    D_CONC -->|"EmitAgentPrompt"| PROMPT_EMIT
+    PROMPT_EMIT -->|"contract + safety rules"| LLM
     D_CONC <-->|"PatchIR + .cir diff"| REP
 
     MIR_EX -->|"ExtractSyncNet"| D_PN
@@ -131,7 +132,7 @@ flowchart TD
 
 ---
 
-## 4. Clean-Slate 10-Crate Workspace Topology
+## 4. Clean-Slate 9-Crate Workspace Topology
 
 ```mermaid
 flowchart LR
@@ -140,10 +141,9 @@ flowchart LR
     CORE["concir-core (Arena / Type / CoreExpr / FusedLoc / Interfaces / PassManager)"]
     DIAL["concir-dialects (req / conc / scf / cf / cs / spec / diff)"]
     DSL["concir-dsl (.cir Parser / Formatter / JSON-AST)"]
-    PASS["concir-passes (lower_req / lower_conc / extract_design_cs)"]
+    PASS["concir-passes (lower_req / lower_conc / extract_design_cs / prompt)"]
     PNB["concir-pn (unipn-ir/1 / DOT / PNML / Refinement / ModelCheck)"]
     SMT["concir-smt (SMT-LIB2 / Z3 / cvc5)"]
-    CG["concir-codegen (Anchor Safe Rust + ProvenanceMap)"]
     REP["concir-repair (PatchIR / RepairAdvice / 4-Gate Funnel)"]
     MIR["concir-mir (rustc --emit=mir -> pn + cs + MirFacts)"]
     CLI["concir-cli (unified concir binary + MCP Manifest)"]
@@ -154,7 +154,6 @@ flowchart LR
     PASS --> PNB
     UNIPN --> PNB
     PASS --> SMT
-    PASS --> CG
     DIAL --> MIR
     PNB --> MIR
     DSL --> REP
@@ -162,7 +161,6 @@ flowchart LR
     SMT --> REP
     MIR --> REP
     REP --> CLI
-    CG --> CLI
 ```
 
 ---
@@ -175,9 +173,8 @@ flowchart LR
 | `concir-dialects` | [lib.rs](file:///E:/local-repos/ConcIR/crates/concir-dialects/src/lib.rs) | Six-dialect matrix, static diagnostic families, `diff_requirements` |
 | `concir-dsl` | [lib.rs](file:///E:/local-repos/ConcIR/crates/concir-dsl/src/lib.rs) | ConcDSL `.cir` syntax, compact EBNF, type-driven modeling, formatter, JSON AST |
 | `concir-pn` | [lib.rs](file:///E:/local-repos/ConcIR/crates/concir-pn/src/lib.rs) | `unipn-ir/1` profiles, degradation contract, PNML/DOT codecs, stuttering refinement |
-| `concir-passes` | [lib.rs](file:///E:/local-repos/ConcIR/crates/concir-passes/src/lib.rs) | `lower_req_to_pn`, `lower_design_to_pn`, path-sensitive `extract_design_cs` |
+| `concir-passes` | [lib.rs](file:///E:/local-repos/ConcIR/crates/concir-passes/src/lib.rs) | `lower_req_to_pn`, `lower_design_to_pn`, path-sensitive `extract_design_cs`, `emit_agent_prompt` |
 | `concir-smt` | [lib.rs](file:///E:/local-repos/ConcIR/crates/concir-smt/src/lib.rs) | Unified design-time and MIR code-time SMT-LIB2 domain invariant prover |
-| `concir-codegen` | [lib.rs](file:///E:/local-repos/ConcIR/crates/concir-codegen/src/lib.rs) | `#![forbid(unsafe_code)]` Anchor Safe Rust emitter and `provenance_map.json` |
 | `concir-mir` | [lib.rs](file:///E:/local-repos/ConcIR/crates/concir-mir/src/lib.rs) | `rustc --emit=mir` extractor producing `impl_net`, `cs`, and `MirFacts` |
 | `concir-repair` | [lib.rs](file:///E:/local-repos/ConcIR/crates/concir-repair/src/lib.rs) | Loop 0-3 repair routing, `RepairAdvice`, `PatchIR`, 4-gate funnel, code verification |
-| `concir-cli` | [main.rs](file:///E:/local-repos/ConcIR/crates/concir-cli/src/main.rs) | Track A/B workflows, 15 CLI commands, wire schemas, exit codes |
+| `concir-cli` | [main.rs](file:///E:/local-repos/ConcIR/crates/concir-cli/src/main.rs) | Track A/B workflows, 17 CLI commands (including `prompt`), wire schemas, exit codes |

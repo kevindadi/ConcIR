@@ -14,7 +14,6 @@ concir-dsl.workspace = true
 concir-pn.workspace = true
 concir-passes.workspace = true
 concir-smt.workspace = true
-concir-codegen.workspace = true
 concir-repair.workspace = true
 concir-mir.workspace = true
 unipn.workspace = true
