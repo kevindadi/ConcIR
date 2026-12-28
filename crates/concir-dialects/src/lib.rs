@@ -180,8 +180,27 @@ impl ConcUnit {
 
     /// Look up a `spec` declaration by short name (top-level or qualified `mod::Spec`).
     pub fn find_spec(&self, path: &[String]) -> Option<&req::SpecDecl> {
+        self.find_spec_in_module(path, None)
+    }
+
+    /// Look up a `spec` declaration, checking sibling specs inside `current_mod` first for 1-segment paths.
+    pub fn find_spec_in_module<'a>(
+        &'a self,
+        path: &[String],
+        current_mod: Option<&'a ModuleDecl>,
+    ) -> Option<&'a req::SpecDecl> {
         match path {
-            [name] => self.specs.iter().find(|s| s.name == *name),
+            [name] => {
+                if let Some(m) = current_mod
+                    && let Some(s) = m.items.iter().find_map(|item| match item {
+                        ModuleItem::Spec(s) if s.name == *name => Some(s),
+                        _ => None,
+                    })
+                {
+                    return Some(s);
+                }
+                self.specs.iter().find(|s| s.name == *name)
+            }
             [mod_name, spec_name] => self
                 .modules
                 .iter()
@@ -240,7 +259,7 @@ impl DialectVerifier for ConcUnit {
                     d.loc.clone(),
                 ));
             }
-            diags.extend(conc_verify::verify_design(d, Some(self)));
+            diags.extend(conc_verify::verify_design(d, Some(self), None));
         }
 
         let mut seen_verifies = HashSet::new();
@@ -277,6 +296,7 @@ fn verify_module(module: &ModuleDecl, unit: &ConcUnit, diags: &mut Vec<Diagnosti
     let mut mod_types = HashSet::new();
     let mut mod_specs = HashSet::new();
     let mut mod_designs = HashSet::new();
+    let mut mod_verifies = HashSet::new();
     for item in &module.items {
         match item {
             ModuleItem::Use(_) => {}
@@ -314,9 +334,18 @@ fn verify_module(module: &ModuleDecl, unit: &ConcUnit, diags: &mut Vec<Diagnosti
                         d.loc.clone(),
                     ));
                 }
-                diags.extend(conc_verify::verify_design(d, Some(unit)));
+                diags.extend(conc_verify::verify_design(d, Some(unit), Some(module)));
             }
             ModuleItem::Verify(v) => {
+                if let Some(name) = &v.name
+                    && !mod_verifies.insert(name.as_str())
+                {
+                    diags.push(Diagnostic::error(
+                        "U005",
+                        format!("duplicate verify block '{name}' in module '{}'", module.name),
+                        v.loc.clone(),
+                    ));
+                }
                 diags.extend(v.verify_dialect());
             }
         }

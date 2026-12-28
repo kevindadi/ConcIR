@@ -318,6 +318,50 @@ impl MemoryEffectInterface for Stmt {
                 }
                 out.push(Effect::Write(resource.clone()));
             }
+            Stmt::Let { init, .. } => match init {
+                LetInit::Expr(e) => {
+                    for r in e.referenced_roots() {
+                        out.push(Effect::Read(r));
+                    }
+                }
+                LetInit::Recv { channel } => {
+                    out.push(Effect::Read(channel.clone()));
+                    out.push(Effect::Write(channel.clone()));
+                    out.push(Effect::MayBlock);
+                }
+                LetInit::Spawn { args, .. } | LetInit::Call { args, .. } => {
+                    for arg in args {
+                        for r in arg.referenced_roots() {
+                            out.push(Effect::Read(r));
+                        }
+                    }
+                }
+                LetInit::AtomicLoad { resource, .. } => {
+                    out.push(Effect::Read(resource.clone()));
+                }
+                LetInit::AtomicCas {
+                    resource,
+                    expected,
+                    desired,
+                    ..
+                } => {
+                    for r in expected.referenced_roots() {
+                        out.push(Effect::Read(r));
+                    }
+                    for r in desired.referenced_roots() {
+                        out.push(Effect::Read(r));
+                    }
+                    out.push(Effect::Read(resource.clone()));
+                    out.push(Effect::Write(resource.clone()));
+                }
+            },
+            Stmt::CallStmt { args, .. } => {
+                for arg in args {
+                    for r in arg.referenced_roots() {
+                        out.push(Effect::Read(r));
+                    }
+                }
+            }
             Stmt::Assign { target, value, .. } => {
                 for r in value.referenced_roots() {
                     out.push(Effect::Read(r));
@@ -326,7 +370,47 @@ impl MemoryEffectInterface for Stmt {
                     out.push(Effect::Write(r));
                 }
             }
-            Stmt::Await { .. } => {
+            Stmt::If { cond, .. } | Stmt::While { cond, .. } => {
+                for r in cond.referenced_roots() {
+                    out.push(Effect::Read(r));
+                }
+            }
+            Stmt::Match { scrutinee, .. } => {
+                for r in scrutinee.referenced_roots() {
+                    out.push(Effect::Read(r));
+                }
+            }
+            Stmt::Select { arms, .. } => {
+                for arm in arms {
+                    match arm {
+                        SelectArm::Recv { channel, .. } => {
+                            out.push(Effect::Read(channel.clone()));
+                            out.push(Effect::Write(channel.clone()));
+                            out.push(Effect::MayBlock);
+                        }
+                        SelectArm::Wait { condvar, cond, .. } => {
+                            for r in cond.referenced_roots() {
+                                out.push(Effect::Read(r));
+                            }
+                            out.push(Effect::Acquire(condvar.clone()));
+                            out.push(Effect::MayBlock);
+                        }
+                        SelectArm::Acquire { semaphore, .. } => {
+                            out.push(Effect::Acquire(semaphore.clone()));
+                            out.push(Effect::MayBlock);
+                        }
+                        SelectArm::Default { .. } => {}
+                    }
+                }
+            }
+            Stmt::Await { target, .. } => {
+                if let AwaitTarget::Call { args, .. } = target {
+                    for arg in args {
+                        for r in arg.referenced_roots() {
+                            out.push(Effect::Read(r));
+                        }
+                    }
+                }
                 out.push(Effect::Yield);
                 out.push(Effect::MayBlock);
             }
@@ -341,7 +425,14 @@ impl MemoryEffectInterface for Stmt {
                     }
                 }
             }
-            _ => {}
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    for r in v.referenced_roots() {
+                        out.push(Effect::Read(r));
+                    }
+                }
+            }
+            Stmt::Emit { .. } => {}
         }
         out
     }
@@ -452,6 +543,6 @@ impl RepairableRegionInterface for DesignDecl {
 
 impl concir_core::interfaces::DialectVerifier for DesignDecl {
     fn verify_dialect(&self) -> Vec<concir_core::verdict::Diagnostic> {
-        crate::conc_verify::verify_design(self, None)
+        crate::conc_verify::verify_design(self, None, None)
     }
 }

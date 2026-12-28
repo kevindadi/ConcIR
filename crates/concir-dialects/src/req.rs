@@ -225,6 +225,14 @@ impl TypeEnv for ReqTypeEnv<'_> {
     fn is_known_task(&self, name: &str) -> bool {
         self.roles.contains(name)
     }
+
+    fn is_known_lock(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn is_known_channel(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 impl DialectVerifier for SpecDecl {
@@ -238,6 +246,7 @@ impl DialectVerifier for SpecDecl {
             ));
         }
 
+        let mut init_enum_states = BTreeMap::new();
         let mut states_map = BTreeMap::new();
         for sv in &self.states {
             if states_map.contains_key(sv.name.as_str()) {
@@ -255,7 +264,80 @@ impl DialectVerifier for SpecDecl {
                     sv.loc.clone(),
                 ));
             }
+            if matches!(sv.ty, Type::Enum { .. }) {
+                init_enum_states.insert(sv.name.as_str(), &sv.ty);
+            }
             states_map.insert(sv.name.as_str(), &sv.ty);
+        }
+
+        // Validate every state variable initializer against its declared type.
+        let init_env = ReqTypeEnv {
+            states: init_enum_states,
+            milestones: HashSet::new(),
+            roles: HashSet::new(),
+        };
+        for sv in &self.states {
+            let expr_ty = {
+                // Use empty var map (init cannot reference runtime state) while keeping enum variants visible.
+                struct InitEnv<'a>(&'a ReqTypeEnv<'a>);
+                impl TypeEnv for InitEnv<'_> {
+                    fn lookup_var(&self, _name: &str) -> Option<Type> {
+                        None
+                    }
+                    fn lookup_enum_variant(&self, name: &str) -> Option<Type> {
+                        self.0.lookup_enum_variant(name)
+                    }
+                    fn is_known_task(&self, _name: &str) -> bool {
+                        false
+                    }
+                    fn is_known_lock(&self, _name: &str) -> bool {
+                        false
+                    }
+                    fn is_known_milestone(&self, _name: &str) -> bool {
+                        false
+                    }
+                    fn is_known_channel(&self, _name: &str) -> bool {
+                        false
+                    }
+                }
+                typecheck_expr(&sv.init, &InitEnv(&init_env))
+            };
+            match expr_ty {
+                Ok(ty) => {
+                    let compat = ty == sv.ty
+                        || (ty.is_numeric() && sv.ty.is_numeric())
+                        || matches!(sv.ty, Type::Opaque { .. });
+                    if !compat {
+                        diags.push(Diagnostic::error(
+                            "R003",
+                            format!(
+                                "state '{}' initializer expects {}, got {ty}",
+                                sv.name, sv.ty
+                            ),
+                            sv.loc.clone(),
+                        ));
+                    } else if let (
+                        Type::BoundedInt { lo, hi },
+                        concir_core::expr::CoreExpr::Lit(concir_core::expr::Literal::Int(n)),
+                    ) = (&sv.ty, &sv.init)
+                        && (*n < i128::from(*lo) || *n > i128::from(*hi))
+                    {
+                        diags.push(Diagnostic::error(
+                            "R003",
+                            format!(
+                                "state '{}' initializer {n} is outside bounds {lo}..={hi}",
+                                sv.name
+                            ),
+                            sv.loc.clone(),
+                        ));
+                    }
+                }
+                Err(msg) => diags.push(Diagnostic::error(
+                    "R003",
+                    format!("invalid initializer for state '{}': {msg}", sv.name),
+                    sv.loc.clone(),
+                )),
+            }
         }
 
         let mut milestones = HashSet::new();
