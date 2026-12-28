@@ -102,7 +102,9 @@ fn track_b_stage4_all_six_benchmarks_pass_refinement_and_smt() {
 fn adversarial_code_defect_suite_routes_all_fault_classes() {
     let unit = load_example("account_transfer.cir");
     let base_dir = copy_fixture("account_transfer", "adv_base");
-    let base_lib = fs::read_to_string(base_dir.join("src/lib.rs")).unwrap();
+    let base_lib = fs::read_to_string(base_dir.join("src/lib.rs"))
+        .unwrap()
+        .replace("\r\n", "\n");
 
     // 1. O1 hole purity violation
     let o1_dir = copy_fixture("account_transfer", "adv_o1");

@@ -15,7 +15,7 @@ use concir_core::verdict::{
 };
 use serde::{Deserialize, Serialize};
 use unipn::analysis::invariants::{
-    p_semiflows, t_semiflows, FarkasLimits, InvariantStatus,
+    p_invariant_status, p_semiflows, t_semiflows, FarkasLimits, InvariantStatus,
 };
 use unipn::analysis::tpn::{
     NewlyEnabled, StateClassSpace, TimedHigherOrderError, TimedHigherOrderSpace, TpnSemantics,
@@ -27,15 +27,13 @@ use unipn::analysis::{
 };
 use unipn::{
     BackendResult, BackendVerdict, CapacityPolicy, DataVal, DomainOverflowPolicy,
-    HigherOrderConfig, HigherOrderError, IdMap, Marking, PlaceId, PnBackend, ProfileFlag,
-    QuerySpec, TransitionId,
+    HigherOrderConfig, HigherOrderError, IdMap, Marking, PlaceId, PnBackend, QuerySpec,
+    TransitionId, UniversalModel,
 };
 
-use crate::model::{PlaceRole, PnModule};
+use crate::model::{PlaceRole, PnModule, Profile};
 use crate::schema::ConcirNet;
-use crate::universal::{
-    merge_unipn_degradations, to_universal_model, UniversalProvenance,
-};
+use crate::universal::{merge_unipn_degradations, UniversalProvenance};
 
 /// One minimal-support P-semiflow over place names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,34 +105,24 @@ pub struct ResolvedBackendReport {
 }
 
 /// Compute minimal-support P-/T-semiflows, proven place upper bounds, and structural
-/// conflict pairs for `net` using Farkas elimination with explicit row limit `max_rows`.
+/// conflict pairs directly on `Net<ConcirNetSchema>` using Farkas elimination
+/// with explicit row limit `max_rows`.
 pub fn analyze_structural_invariants(net: &PnModule, max_rows: usize) -> StructuralInvariantReport {
-    let (model, prov) = to_universal_model(net);
-    let mut boundary = net.envelope.soundness_boundary.clone();
-    let mut degradations = DegradationReport::empty();
-    merge_unipn_degradations(&mut degradations, &model.degradations, Location::Unknown);
+    let (concir, prov) = ConcirNet::from_pn_module(net);
+    let mut boundary = concir.envelope.soundness_boundary.clone();
+    let mut degradations = concir.envelope.degradations.clone();
+    merge_unipn_degradations(&mut degradations, &concir.build_degradations, Location::Unknown);
 
-    if model.profiles.contains(ProfileFlag::Parametric) {
-        boundary.push_reason(
-            "uninstantiated_parameters",
-            "model contains uninstantiated symbolic parameters",
-            Location::Unknown,
-        );
-        degradations.push(
-            "analyze_structural_invariants",
-            ApproximationKind::Incomplete,
-            "symbolic parameters prevent exact initial marking evaluation",
-            Location::Unknown,
-        );
-    }
-
-    if model.profiles.contains(ProfileFlag::Data)
-        || model.profiles.contains(ProfileFlag::Color)
-        || model.profiles.contains(ProfileFlag::Time)
-        || model.profiles.contains(ProfileFlag::ArcTime)
-        || model.profiles.contains(ProfileFlag::Stochastic)
-        || model.profiles.contains(ProfileFlag::Priority)
-    {
+    let has_higher_order_or_time = concir.profiles.contains(&Profile::Data)
+        || concir.profiles.contains(&Profile::Color)
+        || concir.profiles.contains(&Profile::Time)
+        || !concir.vars.is_empty()
+        || concir
+            .net
+            .transitions
+            .iter()
+            .any(|t| t.guard.expr.is_some() || !t.update.updates.is_empty() || t.timing.is_some());
+    if has_higher_order_or_time {
         degradations.push(
             "analyze_structural_invariants",
             ApproximationKind::OverApprox,
@@ -148,30 +136,31 @@ pub fn analyze_structural_invariants(net: &PnModule, max_rows: usize) -> Structu
     let mut t_reports = Vec::new();
     let mut place_upper_bounds: BTreeMap<String, u128> = BTreeMap::new();
 
-    match p_semiflows(&model.net, limits) {
+    match p_semiflows(&concir.net, limits) {
         Ok(flows) => {
             for flow in flows {
-                let initial_sum = flow.weighted_sum(&model.initial);
-                let (status, holds_structurally) = match model.p_invariant_status(&flow) {
-                    InvariantStatus::Holds => ("holds".to_string(), true),
-                    InvariantStatus::CapacityUnproven(places) => {
-                        let all_reject = places.iter().all(|&pid| {
-                            model
-                                .net
-                                .place(pid)
-                                .is_some_and(|p| p.capacity.policy == CapacityPolicy::Reject)
-                        });
-                        if all_reject {
-                            ("holds_under_reject_capacity".to_string(), true)
-                        } else {
-                            ("capacity_unproven".to_string(), false)
+                let initial_sum = flow.weighted_sum(&concir.initial);
+                let (status, holds_structurally) =
+                    match p_invariant_status(&concir.net, &flow, &concir.initial) {
+                        InvariantStatus::Holds => ("holds".to_string(), true),
+                        InvariantStatus::CapacityUnproven(places) => {
+                            let all_reject = places.iter().all(|&pid| {
+                                concir
+                                    .net
+                                    .place(pid)
+                                    .is_some_and(|p| p.capacity.policy == CapacityPolicy::Reject)
+                            });
+                            if all_reject {
+                                ("holds_under_reject_capacity".to_string(), true)
+                            } else {
+                                ("capacity_unproven".to_string(), false)
+                            }
                         }
-                    }
-                    InvariantStatus::ResetInSupport(_) => ("reset_in_support".to_string(), false),
-                    InvariantStatus::NonUniformArcInSupport(_) => {
-                        ("non_uniform_arc_in_support".to_string(), false)
-                    }
-                };
+                        InvariantStatus::ResetInSupport(_) => ("reset_in_support".to_string(), false),
+                        InvariantStatus::NonUniformArcInSupport(_) => {
+                            ("non_uniform_arc_in_support".to_string(), false)
+                        }
+                    };
 
                 let terms: Vec<(String, u64)> = flow
                     .iter()
@@ -211,7 +200,7 @@ pub fn analyze_structural_invariants(net: &PnModule, max_rows: usize) -> Structu
         }
     }
 
-    match t_semiflows(&model.net, limits) {
+    match t_semiflows(&concir.net, limits) {
         Ok(flows) => {
             for flow in flows {
                 let terms = flow
@@ -236,7 +225,7 @@ pub fn analyze_structural_invariants(net: &PnModule, max_rows: usize) -> Structu
         }
     }
 
-    let conflict_pairs = conflict_sets(&model.net)
+    let conflict_pairs = conflict_sets(&concir.net)
         .into_iter()
         .map(|(a, b)| {
             let na = prov
@@ -260,6 +249,46 @@ pub fn analyze_structural_invariants(net: &PnModule, max_rows: usize) -> Structu
         place_upper_bounds,
         conflict_pairs,
     }
+}
+
+fn check_unlifted_data_semantics(
+    concir: &ConcirNet,
+    model: &UniversalModel,
+    pass: &str,
+    boundary: &mut SoundnessBoundary,
+    degradations: &mut DegradationReport,
+) -> bool {
+    let mut unlifted = false;
+    for t in &concir.net.transitions {
+        let ti = t.id.index();
+        if t.guard.expr.is_some()
+            && model.net.transitions.get(ti).is_some_and(|mt| mt.guard.is_none())
+        {
+            unlifted = true;
+            let msg = format!(
+                "transition '{}' guard cannot be lifted exactly into UniPN BoolExpr",
+                t.name
+            );
+            boundary.push_reason("unlifted_guard_expr", msg.clone(), t.label.loc.clone());
+            degradations.push(pass, ApproximationKind::Incomplete, msg, t.label.loc.clone());
+        }
+        if !t.update.updates.is_empty()
+            && model
+                .net
+                .transitions
+                .get(ti)
+                .is_some_and(|mt| mt.update.is_none())
+        {
+            unlifted = true;
+            let msg = format!(
+                "transition '{}' updates cannot be lifted exactly into UniPN VarUpdate",
+                t.name
+            );
+            boundary.push_reason("unlifted_update_expr", msg.clone(), t.label.loc.clone());
+            degradations.push(pass, ApproximationKind::Incomplete, msg, t.label.loc.clone());
+        }
+    }
+    unlifted
 }
 
 struct TimedOverflowObserver<'a>(&'a Cell<bool>);
@@ -489,55 +518,13 @@ pub fn analyze_timed_higher_order(net: &PnModule, max_states: usize) -> TimedAna
     let mut degradations = DegradationReport::empty();
     merge_unipn_degradations(&mut degradations, &model.degradations, Location::Unknown);
 
-    let mut unlifted = false;
-    for t in &concir.net.transitions {
-        let ti = t.id.index();
-        if t.guard.expr.is_some()
-            && model.net.transitions.get(ti).is_some_and(|mt| mt.guard.is_none())
-        {
-            unlifted = true;
-            boundary.push_reason(
-                "unlifted_guard_expr",
-                format!(
-                    "transition '{}' guard cannot be lifted exactly into UniPN BoolExpr",
-                    t.name
-                ),
-                t.label.loc.clone(),
-            );
-            degradations.push(
-                "analyze_timed_higher_order",
-                ApproximationKind::Incomplete,
-                format!(
-                    "transition '{}' guard cannot be lifted exactly into UniPN BoolExpr",
-                    t.name
-                ),
-                t.label.loc.clone(),
-            );
-        }
-        if !t.update.updates.is_empty()
-            && model.net.transitions.get(ti).is_some_and(|mt| mt.update.is_none())
-        {
-            unlifted = true;
-            boundary.push_reason(
-                "unlifted_update_expr",
-                format!(
-                    "transition '{}' updates cannot be lifted exactly into UniPN VarUpdate",
-                    t.name
-                ),
-                t.label.loc.clone(),
-            );
-            degradations.push(
-                "analyze_timed_higher_order",
-                ApproximationKind::Incomplete,
-                format!(
-                    "transition '{}' updates cannot be lifted exactly into UniPN VarUpdate",
-                    t.name
-                ),
-                t.label.loc.clone(),
-            );
-        }
-    }
-    if unlifted {
+    if check_unlifted_data_semantics(
+        &concir,
+        &model,
+        "analyze_timed_higher_order",
+        &mut boundary,
+        &mut degradations,
+    ) {
         let verdict = Verdict::unknown(
             boundary.clone(),
             "unsupported CoreExpr guard or update prevented exact timed higher-order analysis",
@@ -782,9 +769,11 @@ pub fn run_pn_backend<B: PnBackend>(
     backend: &B,
     query: &QuerySpec,
 ) -> ResolvedBackendReport {
-    let (model, prov) = to_universal_model(net);
+    let (concir, prov) = ConcirNet::from_pn_module(net);
+    let model = concir.to_universal_model();
     let result = backend.verify(&model, query);
     let witness = resolve_backend_witness(&result, None, &prov);
+    let mut effective_boundary = concir.envelope.soundness_boundary.clone();
     let mut degradations = DegradationReport::empty();
     let mut model_deg = DegradationReport::empty();
     merge_unipn_degradations(&mut model_deg, &model.degradations, Location::Unknown);
@@ -797,6 +786,28 @@ pub fn run_pn_backend<B: PnBackend>(
     }
     degradations.merge(res_deg);
     let approx = degradations.overall_approx();
+
+    if matches!(approx, ApproximationKind::Exact | ApproximationKind::Extension)
+        && check_unlifted_data_semantics(
+            &concir,
+            &model,
+            "run_pn_backend",
+            &mut effective_boundary,
+            &mut degradations,
+        )
+    {
+        return ResolvedBackendReport {
+            backend: result.backend,
+            verdict: Verdict::unknown(
+                effective_boundary,
+                "unsupported CoreExpr guard or update prevented exact backend verification",
+            ),
+            raw_verdict: "unknown".to_string(),
+            summary: result.summary,
+            witness: Vec::new(),
+            degradations,
+        };
+    }
 
     let (raw_verdict, verdict) = match result.verdict {
         BackendVerdict::Satisfied => {
@@ -824,13 +835,13 @@ pub fn run_pn_backend<B: PnBackend>(
                     matches!(approx, ApproximationKind::Exact | ApproximationKind::Extension)
                 }
             };
-            let v = if !net.envelope.soundness_boundary.complete {
+            let v = if !effective_boundary.complete {
                 Verdict::unknown(
-                    net.envelope.soundness_boundary.clone(),
+                    effective_boundary.clone(),
                     "model soundness boundary is incomplete",
                 )
             } else if !sound_approx {
-                let mut bnd = net.envelope.soundness_boundary.clone();
+                let mut bnd = effective_boundary.clone();
                 bnd.push_reason(
                     "unsound_approximation",
                     format!("{approx:?} cannot soundly establish {query:?}"),
@@ -854,11 +865,11 @@ pub fn run_pn_backend<B: PnBackend>(
         }
         BackendVerdict::Unknown => (
             "unknown",
-            Verdict::unknown(net.envelope.soundness_boundary.clone(), result.summary.clone()),
+            Verdict::unknown(effective_boundary.clone(), result.summary.clone()),
         ),
         BackendVerdict::Unsupported => (
             "unsupported",
-            Verdict::unknown(net.envelope.soundness_boundary.clone(), result.summary.clone()),
+            Verdict::unknown(effective_boundary.clone(), result.summary.clone()),
         ),
     };
 

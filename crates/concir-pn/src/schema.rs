@@ -32,10 +32,10 @@ use unipn::analysis::{
 };
 use unipn::{
     ArcDir as UnipnArcDir, BoolExpr, BoundedCapacity, CapacityPolicy, CmpOp, ColorSort,
-    DataStoreSpec, DataVal, DegradationReport as UnipnDegradationReport, Expr, Interval,
-    LiftToUniversal, Marking, Net, NetBuilder, NodeLabel, Op, Place, PlaceId, ProfileFlag,
-    TimingSpec, TokenInit, Transition, TransitionId, UniversalModel, UniversalPlaceExt,
-    UniversalTransitionExt, UpperBound, Val, VarUpdate, VariableAccess,
+    DataStoreSpec, DataVal, DegradationReport as UnipnDegradationReport, Expr, GuardPredicate,
+    Interval, LiftToUniversal, Marking, Net, NetBuilder, NodeLabel, Op, Place, PlaceId,
+    ProfileFlag, StateUpdater, TimingSpec, TokenInit, Transition, TransitionId, UniversalModel,
+    UniversalPlaceExt, UniversalTransitionExt, UpperBound, Val, VarUpdate, VariableAccess,
 };
 
 use crate::explore::{
@@ -200,6 +200,75 @@ impl VariableAccess<String> for ConcirGuard {
 
     fn write_vars(&self) -> Vec<String> {
         Vec::new()
+    }
+}
+
+/// Evaluation context passed to [`ConcirGuard`]'s [`GuardPredicate`] impl.
+pub struct ConcirGuardCtx<'a> {
+    pub concir: &'a ConcirNet,
+    pub state: &'a PnState,
+}
+
+impl<'a> GuardPredicate<ConcirGuardCtx<'a>> for ConcirGuard {
+    type Output = Result<bool, String>;
+
+    fn evaluate(&self, ctx: &ConcirGuardCtx<'a>) -> Self::Output {
+        let Some(guard) = &self.expr else {
+            return Ok(true);
+        };
+        let env = ConcirValueEnv {
+            concir: ctx.concir,
+            state: ctx.state,
+        };
+        match eval_expr(guard, &env) {
+            Ok(Value::Bool(b)) => Ok(b),
+            Ok(other) => Err(format!("guard evaluated to non-Bool value {other:?}")),
+            Err(e) => Err(format!("guard evaluation failed: {e}")),
+        }
+    }
+}
+
+/// Structured error returned by [`ConcirUpdate`]'s [`StateUpdater`] impl.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConcirUpdateError {
+    EvalFault(String),
+    DomainOverflow(String),
+}
+
+/// Evaluation context passed to [`ConcirUpdate`]'s [`StateUpdater`] impl.
+pub struct ConcirUpdateCtx<'a> {
+    pub concir: &'a ConcirNet,
+    pub var_defs: &'a BTreeMap<&'a str, &'a PnVarDecl>,
+    pub current: &'a PnState,
+    pub next_vars: &'a mut BTreeMap<String, Value>,
+}
+
+impl<'a> StateUpdater<ConcirUpdateCtx<'a>> for ConcirUpdate {
+    type Error = ConcirUpdateError;
+
+    fn apply(&self, ctx: &mut ConcirUpdateCtx<'a>) -> Result<(), Self::Error> {
+        let env = ConcirValueEnv {
+            concir: ctx.concir,
+            state: ctx.current,
+        };
+        for upd in &self.updates {
+            let val = eval_expr(&upd.expr, &env).map_err(|e| {
+                ConcirUpdateError::EvalFault(format!(
+                    "update '{}' evaluation failed: {e}",
+                    upd.target
+                ))
+            })?;
+            if let Some(vdef) = ctx.var_defs.get(upd.target.as_str())
+                && !value_within_type(&val, &vdef.ty)
+            {
+                return Err(ConcirUpdateError::DomainOverflow(format!(
+                    "update '{}' produced out-of-domain value {val:?} for type {}",
+                    upd.target, vdef.ty
+                )));
+            }
+            ctx.next_vars.insert(upd.target.clone(), val);
+        }
+        Ok(())
     }
 }
 
@@ -551,15 +620,19 @@ impl ConcirNet {
                 ArcDir::BroadcastOut => bcast_out.entry(arc.transition).or_default().push(pid),
                 ArcDir::In | ArcDir::Out | ArcDir::Read | ArcDir::Inhibit => {
                     if arc.weight == 0 {
+                        let msg = format!(
+                            "skipped weight-0 arc on place {} -> transition {}",
+                            arc.place, arc.transition
+                        );
                         build_degradations.record(
                             "to_universal_model",
                             None,
                             unipn::ApproximationKind::Incomplete,
-                            format!(
-                                "skipped weight-0 arc on place {} -> transition {}",
-                                arc.place, arc.transition
-                            ),
+                            msg.clone(),
                         );
+                        envelope
+                            .soundness_boundary
+                            .push_reason("zero_weight_arc", msg, Location::Unknown);
                         continue;
                     }
                     match arc.dir {
@@ -978,32 +1051,17 @@ impl<'a> ConcirTransitionSystem<'a> {
         let Some(tr) = self.concir.net.transition(tid) else {
             return false;
         };
-        let Some(guard) = &tr.guard.expr else {
-            return true;
-        };
-        let env = ConcirValueEnv {
+        let ctx = ConcirGuardCtx {
             concir: self.concir,
             state,
         };
-        match eval_expr(guard, &env) {
-            Ok(Value::Bool(true)) => true,
-            Ok(Value::Bool(false)) => false,
-            Ok(other) => {
+        match tr.guard.evaluate(&ctx) {
+            Ok(allowed) => allowed,
+            Err(err) => {
                 observer.on_event(ConcirStepEvent::EvalFault {
                     transition: tid,
                     loc: tr.label.loc.clone(),
-                    message: format!(
-                        "guard on transition '{}' evaluated to non-Bool value {other:?}",
-                        tr.name
-                    ),
-                });
-                false
-            }
-            Err(e) => {
-                observer.on_event(ConcirStepEvent::EvalFault {
-                    transition: tid,
-                    loc: tr.label.loc.clone(),
-                    message: format!("guard evaluation failed on transition '{}': {e}", tr.name),
+                    message: format!("transition '{}': {err}", tr.name),
                 });
                 false
             }
@@ -1028,40 +1086,31 @@ impl<'a> ConcirTransitionSystem<'a> {
             return None;
         }
 
-        let env = ConcirValueEnv {
-            concir: self.concir,
-            state,
-        };
         let mut next_vars = state.vars.clone();
-        for upd in &tr.update.updates {
-            let val = match eval_expr(&upd.expr, &env) {
-                Ok(v) => v,
-                Err(e) => {
+        let mut upd_ctx = ConcirUpdateCtx {
+            concir: self.concir,
+            var_defs: &self.var_defs,
+            current: state,
+            next_vars: &mut next_vars,
+        };
+        if let Err(err) = tr.update.apply(&mut upd_ctx) {
+            match err {
+                ConcirUpdateError::EvalFault(msg) => {
                     observer.on_event(ConcirStepEvent::EvalFault {
                         transition: tid,
                         loc: tr.label.loc.clone(),
-                        message: format!(
-                            "update '{}' evaluation failed on transition '{}': {e}",
-                            upd.target, tr.name
-                        ),
+                        message: format!("transition '{}': {msg}", tr.name),
                     });
-                    return None;
                 }
-            };
-            if let Some(vdef) = self.var_defs.get(upd.target.as_str())
-                && !value_within_type(&val, &vdef.ty)
-            {
-                observer.on_event(ConcirStepEvent::DomainOverflow {
-                    transition: tid,
-                    loc: tr.label.loc.clone(),
-                    message: format!(
-                        "update '{}' on transition '{}' produced out-of-domain value {val:?} for type {}",
-                        upd.target, tr.name, vdef.ty
-                    ),
-                });
-                return None;
+                ConcirUpdateError::DomainOverflow(msg) => {
+                    observer.on_event(ConcirStepEvent::DomainOverflow {
+                        transition: tid,
+                        loc: tr.label.loc.clone(),
+                        message: format!("transition '{}': {msg}", tr.name),
+                    });
+                }
             }
-            next_vars.insert(upd.target.clone(), val);
+            return None;
         }
 
         let next_marking = self

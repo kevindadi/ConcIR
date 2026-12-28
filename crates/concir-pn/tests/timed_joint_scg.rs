@@ -4,13 +4,13 @@ use concir_core::loc::{FileId, Location, Span};
 use concir_core::ty::Type;
 use concir_core::verdict::{ApproximationKind, Verdict};
 use concir_pn::{
-    analyze_timed_higher_order, analyze_timed_state_classes, lift_core_bool_expr, lift_core_expr,
-    lift_core_updates, ArcDir, ConcirNet, PlaceRole, PnModule, PnUpdate, PnVarDecl, Profile,
-    RwFootprint,
+    analyze_structural_invariants, analyze_timed_higher_order, analyze_timed_state_classes,
+    concir_deadlock_query, lift_core_bool_expr, lift_core_expr, lift_core_updates, run_pn_backend,
+    ArcDir, ConcirNet, PlaceRole, PnModule, PnUpdate, PnVarDecl, Profile, RwFootprint,
 };
 use unipn::analysis::tpn::{state_class_graph, TpnSemantics};
 use unipn::analysis::{AnalysisConfig, SearchStrategy};
-use unipn::{BoolExpr, CmpOp, Expr, Op, Val};
+use unipn::{BoolExpr, BuiltinHigherOrderBackend, CmpOp, Expr, Op, Val};
 
 fn loc(line: u32) -> Location {
     Location::DslSpan(Span::new(FileId(30), line, 1, line, 24))
@@ -539,4 +539,144 @@ fn timed_analyses_catch_mid_exploration_dbm_overflow_as_unknown() {
         ho_rep.degradations.overall_approx(),
         ApproximationKind::Incomplete
     );
+}
+
+#[test]
+fn higher_order_backend_proves_data_net_and_fails_closed_on_unlifted_update() {
+    // (a) Deadlock-free bounded Data net passes via BuiltinHigherOrderBackend.
+    let mut safe = PnModule::new("ho_safe", [Profile::Pt, Profile::Data]);
+    safe.add_var(
+        "n",
+        Type::BoundedInt { lo: 0, hi: 2 },
+        parse_expr("0").unwrap(),
+        loc(1),
+    );
+    let sp0 = safe.add_place("start", PlaceRole::Control, None, 1, None, loc(2));
+    let sp_end = safe.add_place("end", PlaceRole::ControlEnd, None, 0, None, loc(3));
+    let st = safe.add_transition(
+        "advance",
+        ActionLabel::FnComplete("run".into()),
+        Some(parse_expr("n < 2").unwrap()),
+        vec![PnUpdate {
+            target: "n".into(),
+            expr: parse_expr("n + 1").unwrap(),
+        }],
+        RwFootprint::default(),
+        loc(4),
+    );
+    safe.add_arc(sp0, st, ArcDir::In, 1);
+    safe.add_arc(sp_end, st, ArcDir::Out, 1);
+    let safe_rep = run_pn_backend(
+        &safe,
+        &BuiltinHigherOrderBackend::default(),
+        &concir_deadlock_query(&safe),
+    );
+    assert_eq!(safe_rep.verdict, Verdict::Pass);
+
+    // (b) Deadlocking Data net fails with resolved witness Location.
+    let mut bad = PnModule::new("ho_deadlock", [Profile::Pt, Profile::Data]);
+    bad.add_var(
+        "n",
+        Type::BoundedInt { lo: 0, hi: 2 },
+        parse_expr("0").unwrap(),
+        loc(10),
+    );
+    let bp0 = bad.add_place("start", PlaceRole::Control, None, 1, None, loc(11));
+    let bp1 = bad.add_place("mid", PlaceRole::Control, None, 0, None, loc(12));
+    let bp_end = bad.add_place("end", PlaceRole::ControlEnd, None, 0, None, loc(13));
+    let bt1 = bad.add_transition(
+        "step_one",
+        ActionLabel::Tau,
+        None,
+        vec![PnUpdate {
+            target: "n".into(),
+            expr: parse_expr("1").unwrap(),
+        }],
+        RwFootprint::default(),
+        loc(14),
+    );
+    let bt2 = bad.add_transition(
+        "blocked_finish",
+        ActionLabel::FnComplete("run".into()),
+        Some(parse_expr("n == 2").unwrap()),
+        Vec::new(),
+        RwFootprint::default(),
+        loc(15),
+    );
+    bad.add_arc(bp0, bt1, ArcDir::In, 1);
+    bad.add_arc(bp1, bt1, ArcDir::Out, 1);
+    bad.add_arc(bp1, bt2, ArcDir::In, 1);
+    bad.add_arc(bp_end, bt2, ArcDir::Out, 1);
+    let bad_rep = run_pn_backend(
+        &bad,
+        &BuiltinHigherOrderBackend::default(),
+        &concir_deadlock_query(&bad),
+    );
+    assert!(matches!(bad_rep.verdict, Verdict::Fail { .. }));
+    assert!(!bad_rep.witness.is_empty());
+    assert_eq!(bad_rep.witness.last().unwrap().loc, loc(14));
+
+    // (c) Unlifted CheckedAdd update fails closed to Unknown (never false Pass/Fail).
+    let mut unlifted = PnModule::new("ho_unlifted", [Profile::Pt, Profile::Data]);
+    unlifted.add_var(
+        "n",
+        Type::BoundedInt { lo: 0, hi: 2 },
+        parse_expr("0").unwrap(),
+        loc(20),
+    );
+    let up0 = unlifted.add_place("start", PlaceRole::Control, None, 1, None, loc(21));
+    let up_end = unlifted.add_place("end", PlaceRole::ControlEnd, None, 0, None, loc(22));
+    let ut = unlifted.add_transition(
+        "checked_step",
+        ActionLabel::FnComplete("run".into()),
+        None,
+        vec![PnUpdate {
+            target: "n".into(),
+            expr: CoreExpr::Binary {
+                op: BinaryOp::CheckedAdd,
+                lhs: Box::new(CoreExpr::Ident("n".into())),
+                rhs: Box::new(CoreExpr::Lit(Literal::Int(1))),
+            },
+        }],
+        RwFootprint::default(),
+        loc(23),
+    );
+    unlifted.add_arc(up0, ut, ArcDir::In, 1);
+    unlifted.add_arc(up_end, ut, ArcDir::Out, 1);
+    let unk_rep = run_pn_backend(
+        &unlifted,
+        &BuiltinHigherOrderBackend::default(),
+        &concir_deadlock_query(&unlifted),
+    );
+    assert!(
+        matches!(&unk_rep.verdict, Verdict::Unknown { boundary, .. } if boundary.reasons.iter().any(|r| r.kind == "unlifted_update_expr")),
+        "expected unlifted_update_expr Unknown verdict, got {:?}",
+        unk_rep.verdict
+    );
+    assert_eq!(
+        unk_rep.degradations.overall_approx(),
+        ApproximationKind::Incomplete
+    );
+
+    // (d) Direct schema-generic structural invariants preserve mutex bounds & semiflows.
+    let mut mutex_net = PnModule::new("schema_mutex_inv", [Profile::Pt]);
+    let mtx = mutex_net.add_place("mtx", PlaceRole::Mutex, None, 1, Some(1), loc(30));
+    let idle = mutex_net.add_place("idle", PlaceRole::Control, None, 2, None, loc(31));
+    let crit = mutex_net.add_place("crit", PlaceRole::Control, None, 0, None, loc(32));
+    let acq = mutex_net.add_transition("acquire", ActionLabel::Tau, None, Vec::new(), RwFootprint::default(), loc(33));
+    let rel = mutex_net.add_transition("release", ActionLabel::Tau, None, Vec::new(), RwFootprint::default(), loc(34));
+    mutex_net.add_arc(idle, acq, ArcDir::In, 1);
+    mutex_net.add_arc(mtx, acq, ArcDir::In, 1);
+    mutex_net.add_arc(crit, acq, ArcDir::Out, 1);
+    mutex_net.add_arc(crit, rel, ArcDir::In, 1);
+    mutex_net.add_arc(idle, rel, ArcDir::Out, 1);
+    mutex_net.add_arc(mtx, rel, ArcDir::Out, 1);
+
+    let inv = analyze_structural_invariants(&mutex_net, 10_000);
+    assert!(inv.complete);
+    assert!(inv.p_semiflows.len() >= 2);
+    assert!(!inv.t_semiflows.is_empty());
+    assert_eq!(inv.place_upper_bounds.get("mtx"), Some(&1));
+    assert_eq!(inv.place_upper_bounds.get("crit"), Some(&1));
+    assert_eq!(inv.place_upper_bounds.get("idle"), Some(&2));
 }
