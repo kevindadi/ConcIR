@@ -117,13 +117,13 @@ pub fn run_code_to_net_suite(root: &Path, solver: SolverKind) -> Result<Vec<Code
     )?);
     entries.push(run_track_a_case(
         root,
-        "defect_unwind_conservation",
-        "benchmarks/code_to_net/defect_unwind_conservation",
-        Some("benchmarks/code_to_net/defect_unwind_conservation/contract.cir"),
+        "defect_domain_conservation",
+        "benchmarks/code_to_net/defect_domain_conservation",
+        Some("benchmarks/code_to_net/defect_domain_conservation/contract.cir"),
         true,
         "negative_code_defect",
-        "DomainInvariantFail(UnwindExit)/Loop1LocalCode",
-        Some(FailureClass::DomainInvariantFail(ExitKind::UnwindExit)),
+        "DomainInvariantFail(Normal)/Loop1LocalCode",
+        Some(FailureClass::DomainInvariantFail(ExitKind::Normal)),
         Some(RepairLoop::Loop1LocalCode),
         false,
         solver,

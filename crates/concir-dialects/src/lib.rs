@@ -7,7 +7,7 @@
 //! | [`req`] | Requirement (lock-free) | `spec`, `state`, `milestone`, `role`, transitions | Self-check, witness animation, `N_req` bound |
 //! | [`conc`] | Concurrent design | Owned `mutex`/`rwlock`/`condvar`/`channel`/`semaphore`/`atomic`/`var`, RAII `lock`/`read`/`write`/`wait`, `scope`/`select`/`await`, `@hole`, `opaque`, `glue` | Static verifier, lock-order repair, Anchor codegen, lowering |
 //! | [`scf_cf`] | Control-flow mid-end | `scf.if`/`while`/`match`/`return` and canonical CFG `cf.*` with explicit acquire/release | Lock-order analysis, CFG lowering to `pn` |
-//! | [`cs`] | Critical-section SSA | `CriticalSection`, `InitState`, `MirFacts` (`O1`, `O3`, `lock_across_await`, `toctou_splits`, `soundness_boundary`), exit kinds (`Normal`, `EarlyReturnErr`, `DropExit`, `UnwindExit`, `Init`) | `concir-smt` (design-time and MIR code-time) |
+//! | [`cs`] | Critical-section SSA | `CriticalSection`, `InitState`, `MirFacts` (`O1`, `O3`, `lock_across_await`, `toctou_splits`, `soundness_boundary`), exit kinds (`Normal`, `DropExit`, `Init`; MIR cleanup/panic/unwind/error-return paths excluded) | `concir-smt` (design-time and MIR code-time) |
 //! | [`spec`] | Unified obligations | `deadlock_free`, `invariant`, `conserves`, `bounds`, `monotonic`, `precedence`, `response`, `before_completion`, `order`, `reachable`, `completes`, `ctl`, `ltl` | `concir-pn`, `concir-smt`, refinement, NL back-translation |
 //! | `pn` (`concir-pn`) | Petri-net bus | `PnModule` (`unipn-ir/1`), profiles, arcs, `PnEnvelope` | `unipn`, refinement, DOT/PNML codecs |
 //!

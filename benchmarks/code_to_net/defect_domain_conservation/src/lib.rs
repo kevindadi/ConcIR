@@ -26,7 +26,7 @@ impl Shared {
 
 pub fn transfer(shared: std::sync::Arc<Shared>) {
     let mut g = shared.vault.lock().unwrap();
-    g.a = g.a - 1;
-    assert!(g.a >= 0);
-    g.b = g.b + 1;
+    if g.a > 0 {
+        g.a = g.a - 1;
+    }
 }

@@ -443,12 +443,6 @@ pub fn advise_from_smt_failure(
     loc: Location,
 ) -> RepairAdvice {
     let guidance = match exit_kind {
-        ExitKind::UnwindExit => vec![
-            "Compute updated values with `checked_add`/`checked_sub` or bounds checks BEFORE mutating any guarded field so panics cannot leave partial writes.".into(),
-        ],
-        ExitKind::EarlyReturnErr => vec![
-            "Move validation checks and fallible `?` operations BEFORE mutating any guarded field.".into(),
-        ],
         ExitKind::Init => vec![
             "Update the `Mutex::new(...)` / `RwLock::new(...)` constructor initializer so the base case satisfies the invariant.".into(),
         ],

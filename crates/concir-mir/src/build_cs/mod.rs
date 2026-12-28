@@ -1,5 +1,6 @@
 //! Extract `InitState` constructors and path-sensitive `CriticalSection` SSA CFGs
-//! (covering `Normal`, `EarlyReturnErr`, `DropExit`, `UnwindExit`, and `Init`) from MIR.
+//! (covering `Normal`, `DropExit`, and `Init` only; MIR `cleanup`, `panic`, `unwind`,
+//! and `EarlyReturnErr` error-return paths are excluded) from MIR.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -279,33 +280,32 @@ fn extract_sections_in_fn(
         }
         let mut field_post: BTreeMap<String, CoreExpr> = BTreeMap::new();
         let mut overflow_conds: BTreeMap<u32, CoreExpr> = BTreeMap::new();
-        let mut err_discrs: BTreeSet<u32> = BTreeSet::new();
         let mut visited = BTreeSet::new();
 
-        builder.walk(
+        if let Some(root) = builder.walk(
             start_bb,
             &mut local_env,
             &mut field_post,
             &mut overflow_conds,
-            &mut err_discrs,
             &mut visited,
             loc_a,
-        );
+        ) {
+            builder.make_root_zero(root);
+            let fn_name = meta
+                .rust_to_logical_fn
+                .get(&mir_fn.name)
+                .cloned()
+                .unwrap_or_else(|| mir_fn.name.clone());
 
-        let fn_name = meta
-            .rust_to_logical_fn
-            .get(&mir_fn.name)
-            .cloned()
-            .unwrap_or_else(|| mir_fn.name.clone());
-
-        out.push(CriticalSection {
-            function: fn_name,
-            locks,
-            inputs,
-            blocks: builder.blocks,
-            complete: builder.complete,
-            loc: loc_a.clone(),
-        });
+            out.push(CriticalSection {
+                function: fn_name,
+                locks,
+                inputs,
+                blocks: builder.blocks,
+                complete: builder.complete,
+                loc: loc_a.clone(),
+            });
+        }
     }
 }
 
@@ -347,24 +347,52 @@ impl CsBuilder<'_> {
         self.sym_seq += 1;
         format!("{prefix}_{id}")
     }
-    #[allow(clippy::too_many_arguments)]
     fn walk(
         &mut self,
         bid: u32,
         env: &mut BTreeMap<u32, CoreExpr>,
         post: &mut BTreeMap<String, CoreExpr>,
         overflow_conds: &mut BTreeMap<u32, CoreExpr>,
-        err_discrs: &mut BTreeSet<u32>,
         visited: &mut BTreeSet<u32>,
         fallback_loc: &Location,
-    ) -> u32 {
+    ) -> Option<u32> {
         let Some(bb) = self.mir_fn.blocks.get(&bid) else {
-            return self.emit_exit(ExitKind::Normal, post.clone(), fallback_loc.clone());
+            return Some(self.push_block(
+                Vec::new(),
+                CsTerminator::Exit(CsExit {
+                    kind: ExitKind::Normal,
+                    post: post.clone(),
+                    loc: fallback_loc.clone(),
+                }),
+            ));
         };
-        if !visited.insert(bid) {
-            return self.emit_exit(ExitKind::Normal, post.clone(), fallback_loc.clone());
+        if bb.is_cleanup {
+            return None;
         }
+        if !visited.insert(bid) {
+            return Some(self.push_block(
+                Vec::new(),
+                CsTerminator::Exit(CsExit {
+                    kind: ExitKind::Normal,
+                    post: post.clone(),
+                    loc: fallback_loc.clone(),
+                }),
+            ));
+        }
+        let res = self.walk_inner(bb, env, post, overflow_conds, visited, fallback_loc);
+        visited.remove(&bid);
+        res
+    }
 
+    fn walk_inner(
+        &mut self,
+        bb: &crate::mir_parser::MirBlock,
+        env: &mut BTreeMap<u32, CoreExpr>,
+        post: &mut BTreeMap<String, CoreExpr>,
+        overflow_conds: &mut BTreeMap<u32, CoreExpr>,
+        visited: &mut BTreeSet<u32>,
+        fallback_loc: &Location,
+    ) -> Option<u32> {
         let mut bindings = Vec::new();
         for stmt in &bb.stmts {
             if let MirStmt::Assign { lhs, rhs, .. } = stmt {
@@ -421,27 +449,16 @@ impl CsBuilder<'_> {
                     overflow_conds.insert(dst, no_ovf);
                     continue;
                 }
-                // `discriminant(_10)` where `_10` came from `Try::branch`.
-                if let Some(inner) = rhs
-                    .trim()
-                    .strip_prefix("discriminant(")
-                    .and_then(|s| s.strip_suffix(')'))
-                    && let Some(src) = parse_local_id(inner)
-                    && err_discrs.contains(&src)
-                {
-                    err_discrs.insert(dst);
-                    continue;
-                }
                 if let Some(expr) = parse_mir_rvalue_with_fields(rhs, env, &resolve_field) {
                     env.insert(dst, expr);
                 }
             }
         }
 
-        let res_id = match &bb.terminator {
+        match &bb.terminator {
             MirTerm::Goto { target } => {
-                let next = self.walk(*target, env, post, overflow_conds, err_discrs, visited, fallback_loc);
-                self.push_block(bindings, CsTerminator::Goto { target: next })
+                let next = self.walk(*target, env, post, overflow_conds, visited, fallback_loc)?;
+                Some(self.push_block(bindings, CsTerminator::Goto { target: next }))
             }
             MirTerm::Drop {
                 place,
@@ -453,40 +470,34 @@ impl CsBuilder<'_> {
                     .and_then(|id| self.aliases.guard_locals.get(&id))
                     .is_some_and(|g| !g.is_chan_rx && self.locks.contains(&g.resource));
                 if drops_held_guard || target.is_none() {
-                    let kind = if bb.is_cleanup {
-                        ExitKind::UnwindExit
-                    } else {
-                        ExitKind::Normal
-                    };
-                    self.push_block(
+                    Some(self.push_block(
                         bindings,
                         CsTerminator::Exit(CsExit {
-                            kind,
+                            kind: ExitKind::Normal,
                             post: post.clone(),
                             loc: loc.clone(),
                         }),
-                    )
+                    ))
                 } else {
                     let next = self.walk(
                         target.unwrap(),
                         env,
                         post,
                         overflow_conds,
-                        err_discrs,
                         visited,
                         loc,
-                    );
-                    self.push_block(bindings, CsTerminator::Goto { target: next })
+                    )?;
+                    Some(self.push_block(bindings, CsTerminator::Goto { target: next }))
                 }
             }
-            MirTerm::Return { loc } => self.push_block(
+            MirTerm::Return { loc } => Some(self.push_block(
                 bindings,
                 CsTerminator::Exit(CsExit {
                     kind: ExitKind::Normal,
                     post: post.clone(),
                     loc: loc.clone(),
                 }),
-            ),
+            )),
             MirTerm::Assert {
                 cond,
                 expected,
@@ -494,48 +505,38 @@ impl CsBuilder<'_> {
                 loc,
                 ..
             } => {
-                // Constant failing assertion always unwinds immediately.
+                // Unmodeled panic/assertion failure paths are pruned; only the passing continuation remains.
                 if (*expected && cond == "const false") || (!*expected && cond == "const true") {
-                    self.push_block(
-                        bindings,
-                        CsTerminator::Exit(CsExit {
-                            kind: ExitKind::UnwindExit,
-                            post: post.clone(),
-                            loc: loc.clone(),
-                        }),
-                    )
-                } else {
-                    let ok_cond = {
-                        let aliases = self.aliases;
-                        let meta = self.meta;
-                        let post_ref = &*post;
-                        let resolve_field = |raw: &str| -> Option<CoreExpr> {
-                            let (res, field) = aliases.resolve_guarded_field(raw, meta)?;
-                            let key = format!("{res}.{field}");
-                            Some(post_ref.get(&key).cloned().unwrap_or_else(|| pre_expr(&key)))
-                        };
-                        parse_assert_cond(cond, *expected, env, overflow_conds, &resolve_field)
-                    };
-                    let cur_id = self.push_block(bindings, CsTerminator::Goto { target: 0 });
-                    let then_bb = self.walk(
-                        *target,
-                        &mut env.clone(),
-                        &mut post.clone(),
-                        &mut overflow_conds.clone(),
-                        &mut err_discrs.clone(),
-                        &mut visited.clone(),
-                        loc,
-                    );
-                    let unwind_bb = self.emit_exit(ExitKind::UnwindExit, post.clone(), loc.clone());
-                    let branch_cond =
-                        ok_cond.unwrap_or_else(|| CoreExpr::Ident(self.fresh_sym("__assert_ok")));
-                    self.blocks[cur_id as usize].terminator = CsTerminator::Branch {
-                        cond: branch_cond,
-                        then_bb,
-                        else_bb: unwind_bb,
-                    };
-                    cur_id
+                    return None;
                 }
+                let ok_cond = {
+                    let aliases = self.aliases;
+                    let meta = self.meta;
+                    let post_ref = &*post;
+                    let resolve_field = |raw: &str| -> Option<CoreExpr> {
+                        let (res, field) = aliases.resolve_guarded_field(raw, meta)?;
+                        let key = format!("{res}.{field}");
+                        Some(post_ref.get(&key).cloned().unwrap_or_else(|| pre_expr(&key)))
+                    };
+                    parse_assert_cond(cond, *expected, env, overflow_conds, &resolve_field)
+                };
+                let next = self.walk(
+                    *target,
+                    env,
+                    post,
+                    overflow_conds,
+                    visited,
+                    loc,
+                )?;
+                let term = if let Some(c) = ok_cond {
+                    CsTerminator::Assume {
+                        cond: c,
+                        target: next,
+                    }
+                } else {
+                    CsTerminator::Goto { target: next }
+                };
+                Some(self.push_block(bindings, term))
             }
             MirTerm::SwitchInt {
                 discr,
@@ -543,168 +544,180 @@ impl CsBuilder<'_> {
                 otherwise,
                 loc,
             } => {
-                // Handle `Try::branch` (`ControlFlow`): 0 = Continue (Ok), 1 = Break (Err).
-                if let Some(did) = parse_local_id(discr)
-                    && err_discrs.contains(&did)
-                {
-                    let ok_target = targets.iter().find(|(v, _)| *v == 0).map(|(_, b)| *b);
-                    let cur_id = self.push_block(bindings, CsTerminator::Goto { target: 0 });
-                    let err_bb =
-                        self.emit_exit(ExitKind::EarlyReturnErr, post.clone(), loc.clone());
-                    if let Some(ok_b) = ok_target {
-                        let ok_bb = self.walk(
-                            ok_b,
-                            &mut env.clone(),
-                            &mut post.clone(),
-                            &mut overflow_conds.clone(),
-                            &mut err_discrs.clone(),
-                            &mut visited.clone(),
-                            loc,
-                        );
-                        let sym_cond = CoreExpr::Ident(self.fresh_sym("__try_ok"));
-                        self.blocks[cur_id as usize].terminator = CsTerminator::Branch {
-                            cond: sym_cond,
-                            then_bb: ok_bb,
-                            else_bb: err_bb,
-                        };
-                    } else {
-                        self.blocks[cur_id as usize].terminator =
-                            CsTerminator::Goto { target: err_bb };
-                    }
-                    cur_id
-                } else {
-                    let is_bool = parse_local_id(discr)
-                        .and_then(|id| self.mir_fn.locals.get(&id))
-                        .is_some_and(|ty| ty.trim() == "bool");
-                    let cond_expr = {
-                        let aliases = self.aliases;
-                        let meta = self.meta;
-                        let post_ref = &*post;
-                        let resolve_field = |raw: &str| -> Option<CoreExpr> {
-                            let (res, field) = aliases.resolve_guarded_field(raw, meta)?;
-                            let key = format!("{res}.{field}");
-                            Some(post_ref.get(&key).cloned().unwrap_or_else(|| pre_expr(&key)))
-                        };
-                        parse_mir_rvalue_with_fields(discr, env, &resolve_field)
+                let is_bool = parse_local_id(discr)
+                    .and_then(|id| self.mir_fn.locals.get(&id))
+                    .is_some_and(|ty| ty.trim() == "bool");
+                let cond_expr = {
+                    let aliases = self.aliases;
+                    let meta = self.meta;
+                    let post_ref = &*post;
+                    let resolve_field = |raw: &str| -> Option<CoreExpr> {
+                        let (res, field) = aliases.resolve_guarded_field(raw, meta)?;
+                        let key = format!("{res}.{field}");
+                        Some(post_ref.get(&key).cloned().unwrap_or_else(|| pre_expr(&key)))
                     };
-                    let cur_id = self.push_block(bindings, CsTerminator::Goto { target: 0 });
-                    let live_arms: Vec<(u128, u32)> = targets
-                        .iter()
-                        .copied()
-                        .filter(|(_, tb)| {
-                            !matches!(
-                                self.mir_fn.blocks.get(tb).map(|b| &b.terminator),
-                                Some(MirTerm::Unreachable)
-                            )
-                        })
-                        .collect();
-                    let ow_live = !matches!(
-                        self.mir_fn.blocks.get(otherwise).map(|b| &b.terminator),
-                        Some(MirTerm::Unreachable)
-                    );
+                    parse_mir_rvalue_with_fields(discr, env, &resolve_field)
+                };
+                let live_arms: Vec<(u128, u32)> = targets
+                    .iter()
+                    .copied()
+                    .filter(|(_, tb)| {
+                        !matches!(
+                            self.mir_fn.blocks.get(tb).map(|b| &b.terminator),
+                            Some(MirTerm::Unreachable)
+                        )
+                    })
+                    .collect();
+                let ow_live = !matches!(
+                    self.mir_fn.blocks.get(otherwise).map(|b| &b.terminator),
+                    Some(MirTerm::Unreachable)
+                );
 
-                    let first_next = if is_bool
-                        && let Some(ref c) = cond_expr
-                        && live_arms.len() == 1
-                        && live_arms[0].0 == 0
-                        && ow_live
-                    {
-                        let then_bb = self.walk(
-                            *otherwise,
-                            &mut env.clone(),
-                            &mut post.clone(),
-                            &mut overflow_conds.clone(),
-                            &mut err_discrs.clone(),
-                            &mut visited.clone(),
-                            loc,
-                        );
-                        let else_bb = self.walk(
-                            live_arms[0].1,
-                            &mut env.clone(),
-                            &mut post.clone(),
-                            &mut overflow_conds.clone(),
-                            &mut err_discrs.clone(),
-                            &mut visited.clone(),
-                            loc,
-                        );
-                        self.blocks[cur_id as usize].terminator = CsTerminator::Branch {
+                // Two-way boolean fast path.
+                if is_bool
+                    && let Some(ref c) = cond_expr
+                    && live_arms.len() == 1
+                    && live_arms[0].0 == 0
+                    && ow_live
+                {
+                    let then_opt = self.walk(
+                        *otherwise,
+                        &mut env.clone(),
+                        &mut post.clone(),
+                        &mut overflow_conds.clone(),
+                        &mut visited.clone(),
+                        loc,
+                    );
+                    let else_opt = self.walk(
+                        live_arms[0].1,
+                        &mut env.clone(),
+                        &mut post.clone(),
+                        &mut overflow_conds.clone(),
+                        &mut visited.clone(),
+                        loc,
+                    );
+                    let term = match (then_opt, else_opt) {
+                        (Some(then_bb), Some(else_bb)) => CsTerminator::Branch {
                             cond: c.clone(),
                             then_bb,
                             else_bb,
-                        };
-                        return {
-                            visited.remove(&bid);
-                            cur_id
-                        };
-                    } else {
-                        let mut acc = if ow_live || live_arms.is_empty() {
-                            self.walk(
-                                *otherwise,
-                                &mut env.clone(),
-                                &mut post.clone(),
-                                &mut overflow_conds.clone(),
-                                &mut err_discrs.clone(),
-                                &mut visited.clone(),
-                                loc,
-                            )
-                        } else {
-                            let (_, last_b) = live_arms[live_arms.len() - 1];
-                            self.walk(
-                                last_b,
-                                &mut env.clone(),
-                                &mut post.clone(),
-                                &mut overflow_conds.clone(),
-                                &mut err_discrs.clone(),
-                                &mut visited.clone(),
-                                loc,
-                            )
-                        };
-                        let stop = if ow_live || live_arms.is_empty() {
-                            live_arms.len()
-                        } else {
-                            live_arms.len() - 1
-                        };
-                        for &(val, tb) in live_arms[..stop].iter().rev() {
-                            let arm_bb = self.walk(
-                                tb,
-                                &mut env.clone(),
-                                &mut post.clone(),
-                                &mut overflow_conds.clone(),
-                                &mut err_discrs.clone(),
-                                &mut visited.clone(),
-                                loc,
-                            );
-                            let br_cond = match (&cond_expr, is_bool) {
-                                (Some(c), true) if val == 0 => CoreExpr::Unary {
-                                    op: UnaryOp::Not,
-                                    operand: Box::new(c.clone()),
-                                },
-                                (Some(c), true) => c.clone(),
-                                (Some(c), false) => match i128::try_from(val) {
-                                    Ok(iv) => CoreExpr::Binary {
-                                        op: BinaryOp::Eq,
-                                        lhs: Box::new(c.clone()),
-                                        rhs: Box::new(CoreExpr::Lit(Literal::Int(iv))),
-                                    },
-                                    Err(_) => CoreExpr::Ident(self.fresh_sym("__branch_ok")),
-                                },
-                                (None, _) => CoreExpr::Ident(self.fresh_sym("__branch_ok")),
-                            };
-                            acc = self.push_block(
-                                Vec::new(),
-                                CsTerminator::Branch {
-                                    cond: br_cond,
-                                    then_bb: arm_bb,
-                                    else_bb: acc,
-                                },
-                            );
-                        }
-                        acc
+                        },
+                        (Some(target), None) => CsTerminator::Assume {
+                            cond: c.clone(),
+                            target,
+                        },
+                        (None, Some(target)) => CsTerminator::Assume {
+                            cond: CoreExpr::Unary {
+                                op: UnaryOp::Not,
+                                operand: Box::new(c.clone()),
+                            },
+                            target,
+                        },
+                        (None, None) => return None,
                     };
-                    self.blocks[cur_id as usize].terminator =
-                        CsTerminator::Goto { target: first_next };
-                    cur_id
+                    return Some(self.push_block(bindings, term));
                 }
+
+                // General SwitchInt: prune arms that only reach cleanup/panic/unwind/EarlyReturnErr.
+                let mut surviving_arms: Vec<(Option<CoreExpr>, u32)> = Vec::new();
+                let mut pruned_conds: Vec<CoreExpr> = Vec::new();
+                for &(val, tb) in &live_arms {
+                    let opt_c = match (&cond_expr, is_bool) {
+                        (Some(c), true) if val == 0 => Some(CoreExpr::Unary {
+                            op: UnaryOp::Not,
+                            operand: Box::new(c.clone()),
+                        }),
+                        (Some(c), true) => Some(c.clone()),
+                        (Some(c), false) => i128::try_from(val).ok().map(|iv| CoreExpr::Binary {
+                            op: BinaryOp::Eq,
+                            lhs: Box::new(c.clone()),
+                            rhs: Box::new(CoreExpr::Lit(Literal::Int(iv))),
+                        }),
+                        (None, _) => None,
+                    };
+                    if let Some(arm_bb) = self.walk(
+                        tb,
+                        &mut env.clone(),
+                        &mut post.clone(),
+                        &mut overflow_conds.clone(),
+                        &mut visited.clone(),
+                        loc,
+                    ) {
+                        surviving_arms.push((opt_c, arm_bb));
+                    } else if let Some(c) = opt_c {
+                        pruned_conds.push(c);
+                    }
+                }
+                let ow_opt = if ow_live {
+                    self.walk(
+                        *otherwise,
+                        &mut env.clone(),
+                        &mut post.clone(),
+                        &mut overflow_conds.clone(),
+                        &mut visited.clone(),
+                        loc,
+                    )
+                } else {
+                    None
+                };
+
+                if surviving_arms.is_empty() {
+                    let ow_bb = ow_opt?;
+                    let term = if let Some(mut acc_cond) = pruned_conds.pop().map(|c| CoreExpr::Unary {
+                        op: UnaryOp::Not,
+                        operand: Box::new(c),
+                    }) {
+                        for c in pruned_conds.into_iter().rev() {
+                            acc_cond = CoreExpr::Binary {
+                                op: BinaryOp::And,
+                                lhs: Box::new(CoreExpr::Unary {
+                                    op: UnaryOp::Not,
+                                    operand: Box::new(c),
+                                }),
+                                rhs: Box::new(acc_cond),
+                            };
+                        }
+                        CsTerminator::Assume {
+                            cond: acc_cond,
+                            target: ow_bb,
+                        }
+                    } else {
+                        CsTerminator::Goto { target: ow_bb }
+                    };
+                    return Some(self.push_block(bindings, term));
+                }
+
+                if surviving_arms.len() == 1 && ow_opt.is_none() {
+                    let (opt_c, arm_bb) = surviving_arms.pop().unwrap();
+                    let term = if let Some(c) = opt_c {
+                        CsTerminator::Assume {
+                            cond: c,
+                            target: arm_bb,
+                        }
+                    } else {
+                        CsTerminator::Goto { target: arm_bb }
+                    };
+                    return Some(self.push_block(bindings, term));
+                }
+
+                let mut acc = if let Some(ow_bb) = ow_opt {
+                    ow_bb
+                } else {
+                    surviving_arms.pop().unwrap().1
+                };
+                for (opt_c, arm_bb) in surviving_arms.into_iter().rev() {
+                    let br_cond =
+                        opt_c.unwrap_or_else(|| CoreExpr::Ident(self.fresh_sym("__branch_ok")));
+                    acc = self.push_block(
+                        Vec::new(),
+                        CsTerminator::Branch {
+                            cond: br_cond,
+                            then_bb: arm_bb,
+                            else_bb: acc,
+                        },
+                    );
+                }
+                Some(self.push_block(bindings, CsTerminator::Goto { target: acc }))
             }
             MirTerm::Call {
                 dest,
@@ -720,39 +733,28 @@ impl CsBuilder<'_> {
                     && let Some(g) = self.aliases.guard_locals.get(&a0)
                     && self.locks.contains(&g.resource)
                 {
-                    return self.push_block(
+                    return Some(self.push_block(
                         bindings,
                         CsTerminator::Exit(CsExit {
                             kind: ExitKind::DropExit,
                             post: post.clone(),
                             loc: loc.clone(),
                         }),
-                    );
+                    ));
                 }
+                // `FromResidual` (`?` error return) is excluded from the modeled CFG.
                 if func.contains("FromResidual") {
-                    return self.push_block(
-                        bindings,
-                        CsTerminator::Exit(CsExit {
-                            kind: ExitKind::EarlyReturnErr,
-                            post: post.clone(),
-                            loc: loc.clone(),
-                        }),
-                    );
-                }
-                if func.contains("Try>::branch")
-                    && let Some(d) = dest.as_deref().and_then(parse_local_id)
-                {
-                    err_discrs.insert(d);
+                    return None;
                 }
                 if func.contains("Condvar::wait") {
-                    return self.push_block(
+                    return Some(self.push_block(
                         bindings,
                         CsTerminator::Exit(CsExit {
                             kind: ExitKind::Normal,
                             post: post.clone(),
                             loc: loc.clone(),
                         }),
-                    );
+                    ));
                 }
                 if let Some(d) = dest.as_deref().and_then(parse_local_id)
                     && let Some(checked_expr) = {
@@ -769,32 +771,12 @@ impl CsBuilder<'_> {
                 {
                     env.insert(d, checked_expr);
                 }
-                if let Some(t) = target {
-                    let next = self.walk(*t, env, post, overflow_conds, err_discrs, visited, loc);
-                    self.push_block(bindings, CsTerminator::Goto { target: next })
-                } else {
-                    self.push_block(
-                        bindings,
-                        CsTerminator::Exit(CsExit {
-                            kind: ExitKind::UnwindExit,
-                            post: post.clone(),
-                            loc: loc.clone(),
-                        }),
-                    )
-                }
+                let t = (*target)?;
+                let next = self.walk(t, env, post, overflow_conds, visited, loc)?;
+                Some(self.push_block(bindings, CsTerminator::Goto { target: next }))
             }
-            MirTerm::Resume | MirTerm::Unreachable => self.push_block(
-                bindings,
-                CsTerminator::Exit(CsExit {
-                    kind: ExitKind::UnwindExit,
-                    post: post.clone(),
-                    loc: fallback_loc.clone(),
-                }),
-            ),
-        };
-
-        visited.remove(&bid);
-        res_id
+            MirTerm::Resume | MirTerm::Unreachable => None,
+        }
     }
 
     fn push_block(&mut self, bindings: Vec<(String, CoreExpr)>, terminator: CsTerminator) -> u32 {
@@ -806,8 +788,34 @@ impl CsBuilder<'_> {
         id
     }
 
-    fn emit_exit(&mut self, kind: ExitKind, post: BTreeMap<String, CoreExpr>, loc: Location) -> u32 {
-        self.push_block(Vec::new(), CsTerminator::Exit(CsExit { kind, post, loc }))
+    fn make_root_zero(&mut self, root: u32) {
+        if root == 0 || (root as usize) >= self.blocks.len() {
+            return;
+        }
+        self.blocks.swap(0, root as usize);
+        let remap = |id: u32| -> u32 {
+            if id == 0 {
+                root
+            } else if id == root {
+                0
+            } else {
+                id
+            }
+        };
+        for block in &mut self.blocks {
+            match &mut block.terminator {
+                CsTerminator::Goto { target } | CsTerminator::Assume { target, .. } => {
+                    *target = remap(*target);
+                }
+                CsTerminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    *then_bb = remap(*then_bb);
+                    *else_bb = remap(*else_bb);
+                }
+                CsTerminator::Exit(_) => {}
+            }
+        }
     }
 }
 

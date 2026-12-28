@@ -203,7 +203,7 @@ pub fn deref(p: *const i64) -> i64 { unsafe { *p } }
     );
     let _ = fs::remove_dir_all(&unsafe_dir);
 
-    // 8. UnwindExit, EarlyReturnErr, and Init caught by Z3 SMT
+    // 8. Normal domain violation, pruned unwind/`?` paths, and Init caught by Z3 SMT
     let contract = parse_str(
         r#"
 verify VaultContract {
@@ -215,9 +215,9 @@ verify VaultContract {
     )
     .unwrap();
 
-    // 8a. UnwindExit (partial write before panic)
-    let unwind_dir = write_temp_crate(
-        "adv_unwind",
+    // 8a. Normal-exit conservation failure
+    let normal_dir = write_temp_crate(
+        "adv_normal_domain",
         r#"
 #![forbid(unsafe_code)]
 pub struct Guarded_vault { pub a: i64, pub b: i64 }
@@ -227,23 +227,24 @@ impl Shared {
 }
 pub fn transfer(shared: std::sync::Arc<Shared>) {
     let mut g = shared.vault.lock().unwrap();
-    g.a = g.a - 1;
-    assert!(g.a >= 0);
-    g.b = g.b + 1;
+    if g.a > 0 {
+        g.a = g.a - 1;
+    }
 }
 "#,
     );
-    let rep = analyze_rust_crate(&unwind_dir, Some(&contract), true, SolverKind::Auto).unwrap();
-    assert!(matches!(rep.overall, Verdict::Fail { .. }), "expected UnwindExit fail: {rep:?}");
+    let rep = analyze_rust_crate(&normal_dir, Some(&contract), true, SolverKind::Auto).unwrap();
+    assert!(matches!(rep.overall, Verdict::Fail { .. }), "expected Normal exit fail: {rep:?}");
     assert_eq!(
         rep.advice.unwrap().failure_class,
-        FailureClass::DomainInvariantFail(ExitKind::UnwindExit)
+        FailureClass::DomainInvariantFail(ExitKind::Normal)
     );
-    let _ = fs::remove_dir_all(&unwind_dir);
+    let _ = fs::remove_dir_all(&normal_dir);
 
-    // 8b. EarlyReturnErr (`?` after partial write)
-    let err_dir = write_temp_crate(
-        "adv_early_err",
+    // 8b. Excluded panic/unwind (`assert!`) and `?` (`EarlyReturnErr`) paths do not fail when
+    // the normal path preserves the invariant.
+    let excluded_dir = write_temp_crate(
+        "adv_excluded_unwind_err",
         r#"
 #![forbid(unsafe_code)]
 pub struct Guarded_vault { pub a: i64, pub b: i64 }
@@ -251,7 +252,13 @@ pub struct Shared { pub vault: std::sync::Mutex<Guarded_vault> }
 impl Shared {
     pub fn new() -> Self { Self { vault: std::sync::Mutex::new(Guarded_vault { a: 5, b: 5 }) } }
 }
-pub fn transfer(shared: std::sync::Arc<Shared>) -> Result<(), ()> {
+pub fn transfer_assert(shared: std::sync::Arc<Shared>) {
+    let mut g = shared.vault.lock().unwrap();
+    g.a = g.a - 1;
+    assert!(g.a >= 0);
+    g.b = g.b + 1;
+}
+pub fn transfer_try(shared: std::sync::Arc<Shared>) -> Result<(), ()> {
     let mut g = shared.vault.lock().unwrap();
     if g.a > 0 && g.b < 100 {
         g.a = g.a - 1;
@@ -262,13 +269,12 @@ pub fn transfer(shared: std::sync::Arc<Shared>) -> Result<(), ()> {
 }
 "#,
     );
-    let rep = analyze_rust_crate(&err_dir, Some(&contract), true, SolverKind::Auto).unwrap();
-    assert!(matches!(rep.overall, Verdict::Fail { .. }), "expected EarlyReturnErr fail: {rep:?}");
-    assert_eq!(
-        rep.advice.unwrap().failure_class,
-        FailureClass::DomainInvariantFail(ExitKind::EarlyReturnErr)
+    let rep = analyze_rust_crate(&excluded_dir, Some(&contract), true, SolverKind::Auto).unwrap();
+    assert!(
+        matches!(rep.overall, Verdict::Pass),
+        "expected Pass when unwind and `?` error-return paths are excluded: {rep:?}"
     );
-    let _ = fs::remove_dir_all(&err_dir);
+    let _ = fs::remove_dir_all(&excluded_dir);
 
     // 8c. Init constructor failure
     let init_dir = write_temp_crate(

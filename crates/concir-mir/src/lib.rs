@@ -8,7 +8,8 @@
 //!   unwrap deduplication, transparent `mpsc` receiver mutexes, CFG-ordered `std::thread::scope`
 //!   loop bounds, and unreachable `SwitchInt` arm pruning.
 //! - `cs`: `CsModule` containing constructor `InitState` snapshots, path-sensitive
-//!   `CriticalSection` CFGs across `Normal`, `EarlyReturnErr`, `DropExit`, and `UnwindExit`,
+//!   `CriticalSection` CFGs across `Normal`, `DropExit`, and `Init` (MIR `cleanup`, `panic`,
+//!   `unwind`, and `EarlyReturnErr` error-return paths are excluded by design),
 //!   and static `MirFacts`:
 //!   - `O1` hole purity (flags sync/async calls inside `@hole_begin .. @hole_end`).
 //!   - `O3` data guards (forward must-hold lock dataflow + unguarded `Shared` field checks).

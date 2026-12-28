@@ -14,9 +14,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ExitKind {
     Normal,
-    EarlyReturnErr,
     DropExit,
-    UnwindExit,
     Init,
 }
 
@@ -35,6 +33,10 @@ pub struct CsExit {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CsTerminator {
     Goto {
+        target: u32,
+    },
+    Assume {
+        cond: CoreExpr,
         target: u32,
     },
     Branch {
@@ -169,7 +171,9 @@ impl DialectVerifier for CsModule {
             let len = section.blocks.len() as u32;
             for (idx, bb) in section.blocks.iter().enumerate() {
                 match bb.terminator {
-                    CsTerminator::Goto { target } if target >= len => {
+                    CsTerminator::Goto { target } | CsTerminator::Assume { target, .. }
+                        if target >= len =>
+                    {
                         diags.push(Diagnostic::error(
                             "CS002",
                             format!(

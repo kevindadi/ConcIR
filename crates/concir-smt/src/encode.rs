@@ -611,7 +611,7 @@ pub fn encode_section_exit_queries(
             for v in collect_expr_vars(cond) {
                 if !known.contains_key(&v)
                     && !free_sorts.contains_key(&v)
-                    && (v.starts_with("__try_ok") || v.starts_with("__assert_ok"))
+                    && v.starts_with("__branch_ok")
                 {
                     free_sorts.insert(v, "Bool");
                 }
@@ -748,6 +748,11 @@ fn enumerate_paths<'a>(
     match &block.terminator {
         CsTerminator::Goto { target } => {
             enumerate_paths(section, *target, conds, visited, out)?;
+        }
+        CsTerminator::Assume { cond, target } => {
+            let mut next_conds = conds;
+            next_conds.push(cond.clone());
+            enumerate_paths(section, *target, next_conds, visited, out)?;
         }
         CsTerminator::Branch {
             cond,
