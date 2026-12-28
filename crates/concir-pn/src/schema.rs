@@ -291,13 +291,16 @@ pub fn lift_core_expr(expr: &CoreExpr, vars: &[PnVarDecl]) -> Option<Expr> {
         }
         CoreExpr::Path(segs) => {
             if segs.len() == 2 {
+                let joined = segs.join("::");
+                if vars.iter().any(|v| v.name == joined) {
+                    return Some(Expr::var(joined));
+                }
                 let dotted = format!("{}.{}", segs[0], segs[1]);
                 if vars.iter().any(|v| v.name == dotted) {
                     return Some(Expr::var(dotted));
                 }
-                let joined = segs.join("::");
-                if vars.iter().any(|v| v.name == joined) {
-                    return Some(Expr::var(joined));
+                if vars.iter().any(|v| v.name == segs[1]) {
+                    return Some(Expr::var(segs[1].clone()));
                 }
                 if vars.iter().any(|v| type_contains_variant(&v.ty, &segs[1])) {
                     return Some(Expr::Lit(Val::enum_val(segs[1].clone())));
@@ -421,6 +424,9 @@ pub fn lift_core_updates(updates: &[PnUpdate], vars: &[PnVarDecl]) -> Option<Var
     }
     let mut map = VarUpdate::new();
     for upd in updates {
+        if map.contains_key(&upd.target) {
+            return None;
+        }
         map.insert(upd.target.clone(), lift_core_expr(&upd.expr, vars)?);
     }
     Some(map)

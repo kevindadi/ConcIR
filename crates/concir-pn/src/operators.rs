@@ -5,6 +5,7 @@
 //! - Uniform [`PnBackend`] execution with [`IdMap`]-to-[`Location`] witness
 //!   resolution ([`run_pn_backend`], [`resolve_backend_witness`]).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use concir_core::interfaces::ActionLabel;
@@ -17,15 +18,17 @@ use unipn::analysis::invariants::{
     p_semiflows, t_semiflows, FarkasLimits, InvariantStatus,
 };
 use unipn::analysis::tpn::{
-    state_class_graph, NewlyEnabled, TimedHigherOrderError, TimedHigherOrderSpace, TpnSemantics,
+    NewlyEnabled, StateClassSpace, TimedHigherOrderError, TimedHigherOrderSpace, TpnSemantics,
 };
 use unipn::analysis::{
     conflict_sets, explore_ts, find_deadlocks_in, ActionTransition, AnalysisConfig,
-    SearchStrategy, StateGraph,
+    ObservableTransitionSystem, SearchStrategy, StateGraph, StepDiagnostic, StepObserver,
+    TransitionSystem,
 };
 use unipn::{
-    BackendResult, BackendVerdict, CapacityPolicy, HigherOrderConfig, HigherOrderError, IdMap,
-    Marking, PlaceId, PnBackend, ProfileFlag, QuerySpec, TransitionId,
+    BackendResult, BackendVerdict, CapacityPolicy, DataVal, DomainOverflowPolicy,
+    HigherOrderConfig, HigherOrderError, IdMap, Marking, PlaceId, PnBackend, ProfileFlag,
+    QuerySpec, TransitionId,
 };
 
 use crate::model::{PlaceRole, PnModule};
@@ -259,6 +262,59 @@ pub fn analyze_structural_invariants(net: &PnModule, max_rows: usize) -> Structu
     }
 }
 
+struct TimedOverflowObserver<'a>(&'a Cell<bool>);
+
+impl StepObserver<StepDiagnostic> for TimedOverflowObserver<'_> {
+    fn on_event(&mut self, event: StepDiagnostic) {
+        if matches!(event, StepDiagnostic::TimedOverflow { .. }) {
+            self.0.set(true);
+        }
+    }
+}
+
+struct ObservedTimedSpace<'a, TS> {
+    inner: &'a TS,
+    overflow: Cell<bool>,
+}
+
+impl<'a, TS> ObservedTimedSpace<'a, TS> {
+    fn new(inner: &'a TS) -> Self {
+        Self {
+            inner,
+            overflow: Cell::new(false),
+        }
+    }
+
+    fn overflowed(&self) -> bool {
+        self.overflow.get()
+    }
+}
+
+impl<TS: ObservableTransitionSystem<Event = StepDiagnostic>> TransitionSystem
+    for ObservedTimedSpace<'_, TS>
+{
+    type State = TS::State;
+    type Action = TS::Action;
+
+    fn enabled_actions(&self, state: &Self::State) -> Vec<Self::Action> {
+        self.inner.enabled_actions(state)
+    }
+
+    fn fire_action(&self, state: &Self::State, action: &Self::Action) -> Option<Self::State> {
+        let mut observer = TimedOverflowObserver(&self.overflow);
+        self.inner.fire_observed(state, action, &mut observer)
+    }
+}
+
+fn data_val_has_unknown(val: &DataVal) -> bool {
+    match val {
+        DataVal::Unknown => true,
+        DataVal::Struct(fields) => fields.values().any(data_val_has_unknown),
+        DataVal::Array(items) => items.iter().any(data_val_has_unknown),
+        _ => false,
+    }
+}
+
 fn finalize_timed_report<G, FMark>(
     concir: &ConcirNet,
     prov: &UniversalProvenance,
@@ -358,24 +414,23 @@ where
 /// / LTL-X properties; they must never be used to evaluate branching-time CTL.
 pub fn analyze_timed_state_classes(net: &PnModule, max_states: usize) -> TimedAnalysisReport {
     let (concir, prov) = ConcirNet::from_pn_module(net);
-    let (timed_net, degradations) = concir.to_timed_schema();
+    let (timed_net, mut degradations) = concir.to_timed_schema();
     let mut boundary = concir.envelope.soundness_boundary.clone();
 
     let config = AnalysisConfig {
         strategy: SearchStrategy::Bfs,
         max_states,
     };
-    let scg = match state_class_graph(
-        &timed_net,
-        concir.initial.clone(),
-        TpnSemantics::default(),
-        &config,
-    ) {
-        Ok(graph) => graph,
+    let space = StateClassSpace::new(&timed_net, TpnSemantics::default());
+    let initial = match space.initial_class(&concir.initial) {
+        Ok(c) => c,
         Err(err) => {
-            boundary.push_reason(
-                "dbm_clock_overflow",
-                format!("state-class DBM overflow: {err:?}"),
+            let msg = format!("state-class DBM overflow: {err:?}");
+            boundary.push_reason("dbm_clock_overflow", msg.clone(), Location::Unknown);
+            degradations.push(
+                "analyze_timed_state_classes",
+                ApproximationKind::Incomplete,
+                msg,
                 Location::Unknown,
             );
             let verdict = Verdict::unknown(
@@ -394,6 +449,19 @@ pub fn analyze_timed_state_classes(net: &PnModule, max_states: usize) -> TimedAn
             };
         }
     };
+
+    let observed = ObservedTimedSpace::new(&space);
+    let scg = explore_ts(&observed, initial, &config);
+    if observed.overflowed() {
+        let msg = "state-class DBM clock overflow occurred during exploration";
+        boundary.push_reason("dbm_clock_overflow", msg, Location::Unknown);
+        degradations.push(
+            "analyze_timed_state_classes",
+            ApproximationKind::Incomplete,
+            msg,
+            Location::Unknown,
+        );
+    }
 
     finalize_timed_report(
         &concir,
@@ -486,9 +554,13 @@ pub fn analyze_timed_higher_order(net: &PnModule, max_states: usize) -> TimedAna
         };
     }
 
+    let ho_config = HigherOrderConfig {
+        domain_policy: DomainOverflowPolicy::Unknown,
+        ..HigherOrderConfig::default()
+    };
     let space = match TimedHigherOrderSpace::new(
         &model,
-        HigherOrderConfig::default(),
+        ho_config,
         NewlyEnabled::Atomic,
     ) {
         Ok(s) => s,
@@ -559,10 +631,20 @@ pub fn analyze_timed_higher_order(net: &PnModule, max_states: usize) -> TimedAna
         strategy: SearchStrategy::Bfs,
         max_states,
     };
-    let mut scg = explore_ts(&space, initial, &config);
+    let observed = ObservedTimedSpace::new(&space);
+    let scg = explore_ts(&observed, initial, &config);
+    if observed.overflowed() {
+        let msg = "state-class DBM clock overflow occurred during exploration";
+        boundary.push_reason("dbm_clock_overflow", msg, Location::Unknown);
+        degradations.push(
+            "analyze_timed_higher_order",
+            ApproximationKind::Incomplete,
+            msg,
+            Location::Unknown,
+        );
+    }
     let diag = space.diagnostics();
     if diag.binding_cap_hit {
-        scg.truncated = true;
         boundary.push_reason(
             "binding_cap_hit",
             "higher-order binding enumeration exceeded max_bindings_per_transition",
@@ -598,6 +680,24 @@ pub fn analyze_timed_higher_order(net: &PnModule, max_states: usize) -> TimedAna
             "analyze_timed_higher_order",
             ApproximationKind::OverApprox,
             "an out-of-domain update widened a variable to Unknown",
+            Location::Unknown,
+        );
+    }
+    if !diag.domain_widened_to_unknown
+        && scg
+            .states
+            .iter()
+            .any(|sc| sc.state.vars.values().any(data_val_has_unknown))
+    {
+        boundary.push_reason(
+            "unknown_data_value",
+            "a reachable state contains an Unknown data variable value",
+            Location::Unknown,
+        );
+        degradations.push(
+            "analyze_timed_higher_order",
+            ApproximationKind::Incomplete,
+            "a reachable state contains an Unknown data variable value",
             Location::Unknown,
         );
     }

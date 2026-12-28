@@ -317,4 +317,226 @@ fn core_expr_lifter_supports_arithmetic_comparisons_booleans_enums_and_flat_fiel
         lift_core_bool_expr(&parse_expr("held(mtx)").unwrap(), &vars),
         None
     );
+
+    // Reject duplicate simultaneous update targets instead of silently overwriting.
+    assert_eq!(
+        lift_core_updates(
+            &[
+                PnUpdate {
+                    target: "x".into(),
+                    expr: parse_expr("x + 1").unwrap(),
+                },
+                PnUpdate {
+                    target: "x".into(),
+                    expr: parse_expr("x + 2").unwrap(),
+                },
+            ],
+            &vars
+        ),
+        None
+    );
+
+    // Verify CoreExpr::Path(["a", "b"]) precedence: "a::b" > "a.b" > "b" > enum variant "b".
+    let path_ab = CoreExpr::Path(vec!["a".into(), "b".into()]);
+    let var_colon = PnVarDecl {
+        name: "a::b".into(),
+        ty: Type::Int,
+        init: parse_expr("0").unwrap(),
+        loc: loc(10),
+    };
+    let var_dot = PnVarDecl {
+        name: "a.b".into(),
+        ty: Type::Int,
+        init: parse_expr("0").unwrap(),
+        loc: loc(11),
+    };
+    let var_leaf = PnVarDecl {
+        name: "b".into(),
+        ty: Type::Int,
+        init: parse_expr("0").unwrap(),
+        loc: loc(12),
+    };
+    let var_enum = PnVarDecl {
+        name: "e".into(),
+        ty: Type::Enum {
+            variants: vec!["b".into()],
+        },
+        init: parse_expr("b").unwrap(),
+        loc: loc(13),
+    };
+    assert_eq!(
+        lift_core_expr(
+            &path_ab,
+            &[var_colon.clone(), var_dot.clone(), var_leaf.clone(), var_enum.clone()]
+        ),
+        Some(Expr::var("a::b"))
+    );
+    assert_eq!(
+        lift_core_expr(
+            &path_ab,
+            &[var_dot, var_leaf.clone(), var_enum.clone()]
+        ),
+        Some(Expr::var("a.b"))
+    );
+    assert_eq!(
+        lift_core_expr(&path_ab, &[var_leaf, var_enum.clone()]),
+        Some(Expr::var("b"))
+    );
+    assert_eq!(
+        lift_core_expr(&path_ab, &[var_enum]),
+        Some(Expr::Lit(Val::enum_val("b")))
+    );
+}
+
+#[test]
+fn joint_time_and_data_flags_bounded_int_domain_overflow_and_div_by_zero_as_unknown() {
+    // Case A: out-of-domain BoundedInt update widens to Unknown instead of silently dropping.
+    let mut ovf = PnModule::new("domain_overflow", [Profile::Pt, Profile::Data, Profile::Time]);
+    ovf.add_var(
+        "x",
+        Type::BoundedInt { lo: 0, hi: 2 },
+        parse_expr("0").unwrap(),
+        loc(1),
+    );
+    let p0 = ovf.add_place("p0", PlaceRole::Control, None, 1, None, loc(2));
+    let p_end = ovf.add_place("p_end", PlaceRole::ControlEnd, None, 0, None, loc(3));
+    let p_dead = ovf.add_place("p_dead", PlaceRole::Control, None, 0, None, loc(4));
+    let t_safe = ovf.add_transition(
+        "safe_finish",
+        ActionLabel::FnComplete("run".into()),
+        None,
+        Vec::new(),
+        RwFootprint::default(),
+        loc(5),
+    );
+    let t_ovf = ovf.add_transition(
+        "overflow_deadlock",
+        ActionLabel::Tau,
+        None,
+        vec![PnUpdate {
+            target: "x".into(),
+            expr: parse_expr("x + 10").unwrap(),
+        }],
+        RwFootprint {
+            reads: vec!["x".into()],
+            writes: vec!["x".into()],
+        },
+        loc(6),
+    );
+    ovf.transitions[t_safe].time_window = Some((1, 2));
+    ovf.transitions[t_ovf].time_window = Some((1, 2));
+    ovf.add_arc(p0, t_safe, ArcDir::In, 1);
+    ovf.add_arc(p_end, t_safe, ArcDir::Out, 1);
+    ovf.add_arc(p0, t_ovf, ArcDir::In, 1);
+    ovf.add_arc(p_dead, t_ovf, ArcDir::Out, 1);
+
+    let ovf_rep = analyze_timed_higher_order(&ovf, 100);
+    assert!(matches!(ovf_rep.verdict, Verdict::Unknown { .. }));
+    assert!(!ovf_rep.complete);
+    assert!(ovf_rep
+        .boundary
+        .reasons
+        .iter()
+        .any(|r| r.kind == "domain_widened_to_unknown"));
+    assert_eq!(
+        ovf_rep.degradations.overall_approx(),
+        ApproximationKind::OverApprox
+    );
+
+    // Case B: division by zero produces Unknown even when no guard reads x.
+    let mut div0 = PnModule::new("div_by_zero", [Profile::Pt, Profile::Data, Profile::Time]);
+    div0.add_var(
+        "x",
+        Type::BoundedInt { lo: 0, hi: 5 },
+        parse_expr("0").unwrap(),
+        loc(1),
+    );
+    let dp0 = div0.add_place("p0", PlaceRole::Control, None, 1, None, loc(2));
+    let dp_end = div0.add_place("p_end", PlaceRole::ControlEnd, None, 0, None, loc(3));
+    let dt = div0.add_transition(
+        "div_zero_step",
+        ActionLabel::FnComplete("run".into()),
+        None,
+        vec![PnUpdate {
+            target: "x".into(),
+            expr: parse_expr("1 / 0").unwrap(),
+        }],
+        RwFootprint {
+            reads: Vec::new(),
+            writes: vec!["x".into()],
+        },
+        loc(4),
+    );
+    div0.transitions[dt].time_window = Some((1, 2));
+    div0.add_arc(dp0, dt, ArcDir::In, 1);
+    div0.add_arc(dp_end, dt, ArcDir::Out, 1);
+
+    let div0_rep = analyze_timed_higher_order(&div0, 100);
+    assert!(matches!(div0_rep.verdict, Verdict::Unknown { .. }));
+    assert!(!div0_rep.complete);
+    assert!(div0_rep
+        .boundary
+        .reasons
+        .iter()
+        .any(|r| r.kind == "unknown_data_value"));
+    assert_eq!(
+        div0_rep.degradations.overall_approx(),
+        ApproximationKind::Incomplete
+    );
+}
+
+#[test]
+fn timed_analyses_catch_mid_exploration_dbm_overflow_as_unknown() {
+    let mut net = PnModule::new("mid_dbm_overflow", [Profile::Pt, Profile::Time]);
+    let p0 = net.add_place("p0", PlaceRole::Control, None, 1, None, loc(1));
+    let p1 = net.add_place("p1", PlaceRole::Control, None, 0, None, loc(2));
+    let p_dead = net.add_place("p_dead", PlaceRole::Control, None, 0, None, loc(3));
+    let t1 = net.add_transition(
+        "enable_huge_window",
+        ActionLabel::Tau,
+        None,
+        Vec::new(),
+        RwFootprint::default(),
+        loc(4),
+    );
+    let t2 = net.add_transition(
+        "huge_window_deadlock",
+        ActionLabel::Tau,
+        None,
+        Vec::new(),
+        RwFootprint::default(),
+        loc(5),
+    );
+    net.transitions[t1].time_window = Some((0, 1));
+    net.transitions[t2].time_window = Some((0, (i64::MAX as u64) + 1));
+    net.add_arc(p0, t1, ArcDir::In, 1);
+    net.add_arc(p1, t1, ArcDir::Out, 1);
+    net.add_arc(p1, t2, ArcDir::In, 1);
+    net.add_arc(p_dead, t2, ArcDir::Out, 1);
+
+    let scg_rep = analyze_timed_state_classes(&net, 100);
+    assert!(matches!(scg_rep.verdict, Verdict::Unknown { .. }));
+    assert!(!scg_rep.complete);
+    assert!(scg_rep
+        .boundary
+        .reasons
+        .iter()
+        .any(|r| r.kind == "dbm_clock_overflow"));
+    assert_eq!(
+        scg_rep.degradations.overall_approx(),
+        ApproximationKind::Incomplete
+    );
+
+    let ho_rep = analyze_timed_higher_order(&net, 100);
+    assert!(matches!(ho_rep.verdict, Verdict::Unknown { .. }));
+    assert!(!ho_rep.complete);
+    assert!(ho_rep
+        .boundary
+        .reasons
+        .iter()
+        .any(|r| r.kind == "dbm_clock_overflow"));
+    assert_eq!(
+        ho_rep.degradations.overall_approx(),
+        ApproximationKind::Incomplete
+    );
 }
