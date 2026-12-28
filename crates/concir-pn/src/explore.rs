@@ -9,7 +9,7 @@ use concir_core::ty::Type;
 use concir_core::verdict::SoundnessBoundary;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{ArcDir, PlaceRole, PnModule, PnTransition, PnVarDecl};
+use crate::model::{ArcDir, PlaceRole, PnModule, PnTransition, PnVarDecl, Profile};
 
 /// Search bounds controlling state-space exploration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +66,7 @@ pub struct ExploredGraph {
     pub states: Vec<PnState>,
     pub edges: Vec<PnEdge>,
     pub out_edges: Vec<Vec<usize>>,
+    pub parent: Vec<Option<(usize, usize)>>,
     pub deadlock_states: Vec<usize>,
     pub terminal_states: Vec<usize>,
     pub truncated: bool,
@@ -82,6 +83,20 @@ impl ExploredGraph {
             .enumerate()
             .map(|(idx, e)| (e.from, e.to, idx))
             .collect()
+    }
+
+    /// Reconstruct the shortest BFS firing trace from initial state `#0` to `state_idx`.
+    pub fn trace_to(&self, net: &PnModule, state_idx: usize) -> Vec<WitnessStep> {
+        let mut steps = Vec::new();
+        let mut cur = state_idx;
+        while let Some((prev, tr_idx)) = self.parent.get(cur).copied().flatten() {
+            if let Some(tr) = net.transitions.get(tr_idx) {
+                steps.push(make_witness_step(tr));
+            }
+            cur = prev;
+        }
+        steps.reverse();
+        steps
     }
 }
 
@@ -127,9 +142,7 @@ impl ValueEnv for PnValueEnv<'_> {
 
     fn get_enum_variant(&self, name: &str) -> Option<String> {
         for v in &self.net.vars {
-            if let Type::Enum { variants } = &v.ty
-                && variants.iter().any(|x| x == name)
-            {
+            if type_contains_variant(&v.ty, name) {
                 return Some(name.to_string());
             }
         }
@@ -145,17 +158,17 @@ impl ValueEnv for PnValueEnv<'_> {
         if !has_end {
             return None;
         }
-        let end_marked = self.net.places.iter().any(|p| {
+        let end_marked = self.net.places.iter().enumerate().any(|(idx, p)| {
             p.role == PlaceRole::ControlEnd
                 && p.scope.as_deref() == Some(name)
-                && self.state.tokens[p.id] > 0
+                && self.state.tokens.get(idx).copied().unwrap_or(0) > 0
         });
-        let still_active = self.net.places.iter().any(|p| {
+        let still_active = self.net.places.iter().enumerate().any(|(idx, p)| {
             matches!(
                 p.role,
                 PlaceRole::Control | PlaceRole::Wait | PlaceRole::Reacquire
             ) && p.scope.as_deref() == Some(name)
-                && self.state.tokens[p.id] > 0
+                && self.state.tokens.get(idx).copied().unwrap_or(0) > 0
         });
         Some(end_marked && !still_active)
     }
@@ -164,8 +177,9 @@ impl ValueEnv for PnValueEnv<'_> {
         self.net
             .places
             .iter()
-            .find(|p| matches!(p.role, PlaceRole::Mutex | PlaceRole::RwLock) && p.name == name)
-            .map(|p| self.state.tokens[p.id] < p.init_tokens)
+            .enumerate()
+            .find(|(_, p)| matches!(p.role, PlaceRole::Mutex | PlaceRole::RwLock) && p.name == name)
+            .map(|(idx, p)| self.state.tokens.get(idx).copied().unwrap_or(0) < p.init_tokens)
     }
 
     fn is_emitted(&self, name: &str) -> Option<bool> {
@@ -176,33 +190,35 @@ impl ValueEnv for PnValueEnv<'_> {
         self.net
             .places
             .iter()
-            .find(|p| p.role == PlaceRole::Channel && p.name == name)
-            .map(|p| self.state.tokens[p.id] as i128)
+            .enumerate()
+            .find(|(_, p)| p.role == PlaceRole::Channel && p.name == name)
+            .map(|(idx, _)| self.state.tokens.get(idx).copied().unwrap_or(0) as i128)
+    }
+}
+
+fn type_contains_variant(ty: &Type, name: &str) -> bool {
+    match ty {
+        Type::Enum { variants } => variants.iter().any(|x| x == name),
+        Type::Struct { fields } => fields.values().any(|t| type_contains_variant(t, name)),
+        Type::Array { elem, .. } => type_contains_variant(elem, name),
+        _ => false,
     }
 }
 
 /// Build the initial [`PnState`] for a [`PnModule`].
 pub fn initial_state(net: &PnModule) -> PnState {
     let tokens: Vec<usize> = net.places.iter().map(|p| p.init_tokens).collect();
-    let mut vars = BTreeMap::new();
-    let dummy_state = PnState {
-        tokens: tokens.clone(),
+    let mut state = PnState {
+        tokens,
         vars: BTreeMap::new(),
         emitted: BTreeSet::new(),
     };
     for v in &net.vars {
-        let env = PnValueEnv {
-            net,
-            state: &dummy_state,
-        };
-        let val = eval_expr(&v.init, &env).unwrap_or(default_value_for(&v.ty));
-        vars.insert(v.name.clone(), val);
+        let env = PnValueEnv { net, state: &state };
+        let val = eval_expr(&v.init, &env).unwrap_or_else(|_| default_value_for(&v.ty));
+        state.vars.insert(v.name.clone(), val);
     }
-    PnState {
-        tokens,
-        vars,
-        emitted: BTreeSet::new(),
-    }
+    state
 }
 
 fn default_value_for(ty: &Type) -> Value {
@@ -230,12 +246,42 @@ fn default_value_for(ty: &Type) -> Value {
 /// Perform bounded BFS state-space exploration over a [`PnModule`].
 pub fn explore_pn(net: &PnModule, bounds: ExplorationBounds) -> ExploredGraph {
     let mut boundary = net.envelope.soundness_boundary.clone();
+    if net.profiles.contains(&Profile::Time)
+        || net.transitions.iter().any(|t| t.time_window.is_some())
+    {
+        boundary.push_reason(
+            "unmodeled_time_window",
+            "explore_pn ignores Profile::Time firing intervals; use analyze_timed_state_classes for dense-time verification",
+            Location::Unknown,
+        );
+    }
     let init = initial_state(net);
+
+    let place_idx: BTreeMap<usize, usize> = net
+        .places
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id, i))
+        .collect();
+    let tr_idx: BTreeMap<usize, usize> = net
+        .transitions
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.id, i))
+        .collect();
 
     let mut tr_arcs: Vec<Vec<(usize, ArcDir, usize)>> = vec![Vec::new(); net.transitions.len()];
     for arc in &net.arcs {
-        if arc.transition < tr_arcs.len() {
-            tr_arcs[arc.transition].push((arc.place, arc.dir, arc.weight));
+        match (tr_idx.get(&arc.transition), place_idx.get(&arc.place)) {
+            (Some(&ti), Some(&pi)) => tr_arcs[ti].push((pi, arc.dir, arc.weight)),
+            _ => boundary.push_reason(
+                "dangling_arc",
+                format!(
+                    "arc references unknown place id {} or transition id {}",
+                    arc.place, arc.transition
+                ),
+                Location::Unknown,
+            ),
         }
     }
     let var_defs: BTreeMap<&str, &PnVarDecl> =
@@ -275,9 +321,18 @@ pub fn explore_pn(net: &PnModule, bounds: ExplorationBounds) -> ExploredGraph {
         let mut enabled_any = false;
         let cur_state = states[sidx].clone();
 
-        for tr in &net.transitions {
-            let Some(next) = try_fire(net, tr, &tr_arcs[tr.id], &var_defs, &cur_state) else {
-                continue;
+        for (ti, tr) in net.transitions.iter().enumerate() {
+            let next = match try_fire(net, tr, &tr_arcs[ti], &var_defs, &cur_state) {
+                FireResult::Fired(s) => s,
+                FireResult::Disabled => continue,
+                FireResult::EvalFault(msg) => {
+                    boundary.push_reason("eval_error", msg, tr.loc.clone());
+                    continue;
+                }
+                FireResult::DomainOverflow(msg) => {
+                    boundary.push_reason("domain_overflow", msg, tr.loc.clone());
+                    continue;
+                }
             };
             enabled_any = true;
             let next_idx = if let Some(&existing) = state_index.get(&next) {
@@ -295,7 +350,7 @@ pub fn explore_pn(net: &PnModule, bounds: ExplorationBounds) -> ExploredGraph {
                 let id = states.len();
                 state_index.insert(next.clone(), id);
                 states.push(next);
-                parent.push(Some((sidx, tr.id)));
+                parent.push(Some((sidx, ti)));
                 depths.push(depth + 1);
                 out_edges.push(Vec::new());
                 queue.push_back(id);
@@ -303,23 +358,23 @@ pub fn explore_pn(net: &PnModule, bounds: ExplorationBounds) -> ExploredGraph {
             };
             if let ActionLabel::Milestone(ref ms) = tr.label {
                 reachable_milestones.insert(ms.clone());
-                witness_state_for_ms.entry(ms.clone()).or_insert((sidx, tr.id));
+                witness_state_for_ms.entry(ms.clone()).or_insert((sidx, ti));
             }
             let eidx = edges.len();
             edges.push(PnEdge {
                 from: sidx,
                 to: next_idx,
-                transition: tr.id,
+                transition: ti,
             });
             out_edges[sidx].push(eidx);
         }
 
         if !enabled_any {
-            let has_active_control = net.places.iter().any(|p| {
+            let has_active_control = net.places.iter().enumerate().any(|(pi, p)| {
                 matches!(
                     p.role,
                     PlaceRole::Control | PlaceRole::Wait | PlaceRole::Reacquire
-                ) && cur_state.tokens[p.id] > 0
+                ) && cur_state.tokens.get(pi).copied().unwrap_or(0) > 0
             });
             if has_active_control {
                 deadlock_states.push(sidx);
@@ -331,11 +386,11 @@ pub fn explore_pn(net: &PnModule, bounds: ExplorationBounds) -> ExploredGraph {
 
     let witness_animations = witness_state_for_ms
         .into_iter()
-        .map(|(ms, (from_s, last_tr))| {
-            let mut steps = vec![make_witness_step(&net.transitions[last_tr])];
+        .map(|(ms, (from_s, last_ti))| {
+            let mut steps = vec![make_witness_step(&net.transitions[last_ti])];
             let mut cur = from_s;
-            while let Some((prev, tr_id)) = parent[cur] {
-                steps.push(make_witness_step(&net.transitions[tr_id]));
+            while let Some((prev, tr_i)) = parent[cur] {
+                steps.push(make_witness_step(&net.transitions[tr_i]));
                 cur = prev;
             }
             steps.reverse();
@@ -350,6 +405,7 @@ pub fn explore_pn(net: &PnModule, bounds: ExplorationBounds) -> ExploredGraph {
         states,
         edges,
         out_edges,
+        parent,
         deadlock_states,
         terminal_states,
         truncated,
@@ -368,34 +424,50 @@ fn make_witness_step(tr: &PnTransition) -> WitnessStep {
     }
 }
 
+enum FireResult {
+    Disabled,
+    Fired(PnState),
+    EvalFault(String),
+    DomainOverflow(String),
+}
+
 fn try_fire(
     net: &PnModule,
     tr: &PnTransition,
     arcs: &[(usize, ArcDir, usize)],
     var_defs: &BTreeMap<&str, &PnVarDecl>,
     state: &PnState,
-) -> Option<PnState> {
+) -> FireResult {
+    let mut in_demand: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut out_add: BTreeMap<usize, usize> = BTreeMap::new();
     let mut bcast_ins = Vec::new();
     let mut bcast_outs = Vec::new();
 
     for &(place, dir, weight) in arcs {
         let tok = state.tokens[place];
         match dir {
-            ArcDir::In | ArcDir::Read => {
+            ArcDir::In => {
+                let entry = in_demand.entry(place).or_insert(0);
+                match entry.checked_add(weight) {
+                    Some(sum) => *entry = sum,
+                    None => return FireResult::DomainOverflow(format!("input arc weight overflow on transition '{}'", tr.name)),
+                }
+            }
+            ArcDir::Read => {
                 if tok < weight {
-                    return None;
+                    return FireResult::Disabled;
                 }
             }
             ArcDir::Inhibit => {
-                if tok != 0 {
-                    return None;
+                if tok >= weight {
+                    return FireResult::Disabled;
                 }
             }
             ArcDir::Out => {
-                if let Some(cap) = net.places[place].capacity
-                    && tok.saturating_add(weight) > cap
-                {
-                    return None;
+                let entry = out_add.entry(place).or_insert(0);
+                match entry.checked_add(weight) {
+                    Some(sum) => *entry = sum,
+                    None => return FireResult::DomainOverflow(format!("output arc weight overflow on transition '{}'", tr.name)),
                 }
             }
             ArcDir::BroadcastIn => bcast_ins.push(place),
@@ -403,37 +475,106 @@ fn try_fire(
         }
     }
 
+    for (&place, &demand) in &in_demand {
+        if state.tokens[place] < demand {
+            return FireResult::Disabled;
+        }
+    }
+
+    if bcast_ins.len() != bcast_outs.len() {
+        return FireResult::EvalFault(format!(
+            "unpaired broadcast arcs on transition '{}' ({} in vs {} out)",
+            tr.name,
+            bcast_ins.len(),
+            bcast_outs.len()
+        ));
+    }
+
     let env = PnValueEnv { net, state };
     if let Some(guard) = &tr.guard {
         match eval_expr(guard, &env) {
             Ok(Value::Bool(true)) => {}
-            _ => return None,
+            Ok(Value::Bool(false)) => return FireResult::Disabled,
+            Ok(other) => {
+                return FireResult::EvalFault(format!(
+                    "guard on transition '{}' evaluated to non-Bool value {other:?}",
+                    tr.name
+                ));
+            }
+            Err(e) => {
+                return FireResult::EvalFault(format!(
+                    "guard evaluation failed on transition '{}': {e}",
+                    tr.name
+                ));
+            }
         }
     }
 
     let mut next_vars = state.vars.clone();
     for upd in &tr.updates {
-        let val = eval_expr(&upd.expr, &env).ok()?;
+        let val = match eval_expr(&upd.expr, &env) {
+            Ok(v) => v,
+            Err(e) => {
+                return FireResult::EvalFault(format!(
+                    "update '{}' evaluation failed on transition '{}': {e}",
+                    upd.target, tr.name
+                ));
+            }
+        };
         if let Some(vdef) = var_defs.get(upd.target.as_str())
             && !value_within_type(&val, &vdef.ty)
         {
-            return None;
+            return FireResult::DomainOverflow(format!(
+                "update '{}' on transition '{}' produced out-of-domain value {val:?} for type {}",
+                upd.target, tr.name, vdef.ty
+            ));
         }
         next_vars.insert(upd.target.clone(), val);
     }
 
+    // Phase 1: consume all input arcs, then capture and clear broadcast sources.
     let mut next_tokens = state.tokens.clone();
-    for &(place, dir, weight) in arcs {
-        match dir {
-            ArcDir::In => next_tokens[place] -= weight,
-            ArcDir::Out => next_tokens[place] += weight,
-            ArcDir::Read | ArcDir::Inhibit | ArcDir::BroadcastIn | ArcDir::BroadcastOut => {}
-        }
+    for (&place, &demand) in &in_demand {
+        next_tokens[place] -= demand;
     }
+    let mut bcast_captured = Vec::with_capacity(bcast_ins.len());
     for (wp, rp) in bcast_ins.into_iter().zip(bcast_outs) {
         let moved = next_tokens[wp];
         next_tokens[wp] = 0;
-        next_tokens[rp] += moved;
+        bcast_captured.push((rp, moved));
+    }
+
+    // Phase 2: apply all output arcs and broadcast deliveries with checked capacity bounds.
+    for (&place, &add) in &out_add {
+        let Some(sum) = next_tokens[place].checked_add(add) else {
+            return FireResult::DomainOverflow(format!(
+                "token overflow on place '{}' in transition '{}'",
+                net.places[place].name, tr.name
+            ));
+        };
+        if let Some(cap) = net.places[place].capacity
+            && sum > cap
+        {
+            return FireResult::Disabled;
+        }
+        next_tokens[place] = sum;
+    }
+    for (rp, moved) in bcast_captured {
+        if moved == 0 {
+            continue;
+        }
+        let Some(sum) = next_tokens[rp].checked_add(moved) else {
+            return FireResult::DomainOverflow(format!(
+                "broadcast token overflow on place '{}' in transition '{}'",
+                net.places[rp].name, tr.name
+            ));
+        };
+        if let Some(cap) = net.places[rp].capacity
+            && sum > cap
+        {
+            return FireResult::Disabled;
+        }
+        next_tokens[rp] = sum;
     }
 
     let mut next_emitted = state.emitted.clone();
@@ -441,7 +582,7 @@ fn try_fire(
         next_emitted.insert(ms.clone());
     }
 
-    Some(PnState {
+    FireResult::Fired(PnState {
         tokens: next_tokens,
         vars: next_vars,
         emitted: next_emitted,
@@ -456,8 +597,18 @@ fn value_within_type(val: &Value, ty: &Type) -> bool {
             *n >= i128::from(*lo) && *n <= i128::from(*hi)
         }
         (Value::Enum(v), Type::Enum { variants }) => variants.contains(v),
+        (Value::Struct(fields), Type::Struct { fields: tf }) => {
+            fields.len() == tf.len()
+                && tf
+                    .iter()
+                    .all(|(k, t)| fields.get(k).is_some_and(|v| value_within_type(v, t)))
+        }
+        (Value::Array(items), Type::Array { elem, len }) => {
+            items.len() == *len && items.iter().all(|v| value_within_type(v, elem))
+        }
         (Value::Opaque, Type::Opaque { .. }) => true,
         (Value::Unit, Type::Unit) => true,
-        _ => true,
+        (_, Type::Named(_)) => true,
+        _ => false,
     }
 }

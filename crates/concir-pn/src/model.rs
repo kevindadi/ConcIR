@@ -268,7 +268,17 @@ impl DialectVerifier for PnModule {
         }
 
         let mut place_ids = HashSet::new();
-        for p in &self.places {
+        for (idx, p) in self.places.iter().enumerate() {
+            if p.id != idx {
+                diags.push(Diagnostic::error(
+                    "PN002",
+                    format!(
+                        "non-canonical place id {} at index {idx} ('{}'); place ids must be dense 0..N",
+                        p.id, p.name
+                    ),
+                    p.loc.clone(),
+                ));
+            }
             if !place_ids.insert(p.id) {
                 diags.push(Diagnostic::error(
                     "PN002",
@@ -291,7 +301,17 @@ impl DialectVerifier for PnModule {
         }
 
         let mut tr_ids = HashSet::new();
-        for t in &self.transitions {
+        for (idx, t) in self.transitions.iter().enumerate() {
+            if t.id != idx {
+                diags.push(Diagnostic::error(
+                    "PN002",
+                    format!(
+                        "non-canonical transition id {} at index {idx} ('{}'); transition ids must be dense 0..N",
+                        t.id, t.name
+                    ),
+                    t.loc.clone(),
+                ));
+            }
             if !tr_ids.insert(t.id) {
                 diags.push(Diagnostic::error(
                     "PN002",

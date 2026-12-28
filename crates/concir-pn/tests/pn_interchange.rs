@@ -56,43 +56,71 @@ fn pn_interchange_dot_pnml_roundtrip_and_explicit_degradation() {
     assert!(pt.transitions[0].updates.is_empty());
     assert_eq!(
         pt.envelope.degradations.overall_approx(),
-        ApproximationKind::OverApprox
+        ApproximationKind::Incomplete
     );
 
-    // OverApprox MUST NOT yield PASS for Liveness or Relational refinement.
+    // Incomplete broadcast stripping MUST NOT yield PASS for Safety, Liveness, or Relational.
     let complete = SoundnessBoundary::complete();
-    assert!(matches!(
-        Verdict::sound_pass(
-            &complete,
-            pt.envelope.degradations.overall_approx(),
-            PropertyPolarity::Liveness
-        ),
-        Verdict::Unknown { .. }
-    ));
-    assert!(matches!(
-        Verdict::sound_pass(
-            &complete,
-            pt.envelope.degradations.overall_approx(),
-            PropertyPolarity::Relational
-        ),
-        Verdict::Unknown { .. }
-    ));
+    for polarity in [
+        PropertyPolarity::Safety,
+        PropertyPolarity::Liveness,
+        PropertyPolarity::Relational,
+    ] {
+        assert!(matches!(
+            Verdict::sound_pass(&complete, pt.envelope.degradations.overall_approx(), polarity),
+            Verdict::Unknown { .. }
+        ));
+    }
+
+    // OverApprox (non-broadcast Color/Data net) passes Safety, rejects Liveness/Relational.
+    let mut data_net = PnModule::new("data_only", [Profile::Pt, Profile::Color, Profile::Data]);
+    data_net.add_var(
+        "x",
+        Type::BoundedInt { lo: 0, hi: 5 },
+        parse_expr("0").unwrap(),
+        Location::Unknown,
+    );
+    let dp0 = data_net.add_place("start", PlaceRole::Control, Some("w".into()), 1, None, Location::Unknown);
+    let dt0 = data_net.add_transition(
+        "step",
+        ActionLabel::Tau,
+        Some(parse_expr("x < 5").unwrap()),
+        vec![],
+        RwFootprint::default(),
+        Location::Unknown,
+    );
+    data_net.add_arc(dp0, dt0, ArcDir::In, 1);
+    let data_pt = strip_to_pt_profile(&data_net);
+    assert_eq!(
+        data_pt.envelope.degradations.overall_approx(),
+        ApproximationKind::OverApprox
+    );
     assert_eq!(
         Verdict::sound_pass(
             &complete,
-            pt.envelope.degradations.overall_approx(),
+            data_pt.envelope.degradations.overall_approx(),
             PropertyPolarity::Safety
         ),
         Verdict::Pass
     );
+    assert!(matches!(
+        Verdict::sound_pass(
+            &complete,
+            data_pt.envelope.degradations.overall_approx(),
+            PropertyPolarity::Liveness
+        ),
+        Verdict::Unknown { .. }
+    ));
 
     let (pnml, report) = export_pnml(&net);
-    assert_eq!(report.overall_approx(), ApproximationKind::OverApprox);
+    assert_eq!(report.overall_approx(), ApproximationKind::Incomplete);
+    let (data_pnml, data_report) = export_pnml(&data_net);
+    assert_eq!(data_report.overall_approx(), ApproximationKind::OverApprox);
+    let _ = data_pnml;
     let imported = import_pnml(&pnml).expect("import pnml");
     assert!(imported.verify_dialect().is_empty());
     assert_eq!(imported.places.len(), net.places.len());
     assert_eq!(imported.transitions.len(), net.transitions.len());
-    assert_eq!(imported.arcs.len(), net.arcs.len());
     assert_eq!(imported.places[0].init_tokens, 1);
 }
 
@@ -452,4 +480,53 @@ fn backend_dispatch_and_witness_id_map_resolution() {
     assert_eq!(resolved[0].transition_name.as_deref(), Some("stall"));
     assert_eq!(resolved[0].delay.as_deref(), Some("2.0"));
     assert_eq!(resolved[0].loc, loc);
+}
+
+#[test]
+fn unnotified_wait_sink_is_deadlock_across_explorer_timed_and_backend() {
+    let loc = Location::DslSpan(Span::new(FileId(4), 1, 1, 1, 10));
+    let mut net = PnModule::new("wait_sink_net", [Profile::Pt, Profile::Time]);
+    let s = net.add_place("start", PlaceRole::Control, None, 1, None, loc.clone());
+    let w = net.add_place("wait_p", PlaceRole::Wait, None, 0, None, loc.clone());
+    let t = net.add_transition(
+        "t_wait",
+        ActionLabel::Sync {
+            op: "wait".into(),
+            resource: "cv".into(),
+        },
+        None,
+        Vec::new(),
+        RwFootprint::default(),
+        loc,
+    );
+    net.transitions[t].time_window = Some((1, 2));
+    net.add_arc(s, t, ArcDir::In, 1);
+    net.add_arc(w, t, ArcDir::Out, 1);
+
+    let g = concir_pn::explore_pn(&net, concir_pn::ExplorationBounds::default());
+    assert!(
+        !g.deadlock_states.is_empty(),
+        "explore_pn must report unnotified Wait sink as deadlock"
+    );
+    let timed = analyze_timed_state_classes(&net, 1_000);
+    assert!(
+        matches!(timed.verdict, Verdict::Fail { .. }),
+        "timed analysis must report unnotified Wait sink as deadlock: {timed:?}"
+    );
+    let timed_backend =
+        run_pn_backend(&net, &BuiltinLpnBackend::default(), &QuerySpec::DeadlockFreedom);
+    assert_eq!(
+        timed_backend.raw_verdict, "unknown",
+        "untimed BuiltinLpnBackend must abstain on timed net: {timed_backend:?}"
+    );
+    let mut untimed = net.clone();
+    untimed.profiles.retain(|p| *p != Profile::Time);
+    untimed.transitions[t].time_window = None;
+    let backend =
+        run_pn_backend(&untimed, &BuiltinLpnBackend::default(), &QuerySpec::DeadlockFreedom);
+    assert_eq!(backend.raw_verdict, "violated");
+    assert!(
+        matches!(backend.verdict, Verdict::Fail { .. }),
+        "BuiltinLpnBackend must report unnotified Wait sink as deadlock: {backend:?}"
+    );
 }

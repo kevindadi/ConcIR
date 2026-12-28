@@ -391,7 +391,32 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
             .and_then(|raw| parse_place_role_key(raw))
             .unwrap_or_else(|| map_place_role_from_unipn(p.kind.role));
         let scope = p.kind.metadata.get("concir.scope").cloned();
-        let init_tokens = model.initial.tokens(p.id);
+        let init_tokens = match model.initial.get(p.id) {
+            Some(unipn::TokenInit::Symbolic(_)) => {
+                module.envelope.degradations.push(
+                    "from_universal_model",
+                    ApproximationKind::Incomplete,
+                    format!(
+                        "symbolic initial marking on place '{}' cannot be represented in unipn-ir/1",
+                        p.name
+                    ),
+                    Location::Unknown,
+                );
+                0
+            }
+            _ => model.initial.tokens(p.id),
+        };
+        if p.kind.capacity.is_some() && p.kind.capacity_policy == CapacityPolicy::Clamp {
+            module.envelope.degradations.push(
+                "from_universal_model",
+                ApproximationKind::Incomplete,
+                format!(
+                    "CapacityPolicy::Clamp on place '{}' is not represented in unipn-ir/1 (would act as Reject)",
+                    p.name
+                ),
+                Location::Unknown,
+            );
+        }
         let capacity = match p.kind.capacity {
             Some(cap) if init_tokens > cap => {
                 module.envelope.degradations.push(
@@ -453,6 +478,17 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
                     );
                 }
                 _ => {}
+            }
+            if ts.param_interval.is_some() {
+                module.envelope.degradations.push(
+                    "from_universal_model",
+                    ApproximationKind::Incomplete,
+                    format!(
+                        "parametric firing interval on '{}' is not represented in unipn-ir/1",
+                        tr.name
+                    ),
+                    Location::Unknown,
+                );
             }
             if ts.distribution.is_some() {
                 module.envelope.degradations.push(
@@ -516,6 +552,19 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
                 ApproximationKind::OverApprox,
                 format!(
                     "UniPN transition data guards/updates on '{}' not parsed into CoreExpr",
+                    tr.name
+                ),
+                Location::Unknown,
+            );
+        }
+        if tr.kind.metadata.contains_key("concir.updates")
+            && !tr.kind.data.as_ref().is_some_and(|d| !d.is_empty())
+        {
+            module.envelope.degradations.push(
+                "from_universal_model",
+                ApproximationKind::OverApprox,
+                format!(
+                    "concir.updates metadata on '{}' not lifted into CoreExpr updates",
                     tr.name
                 ),
                 Location::Unknown,
@@ -599,6 +648,14 @@ pub fn from_universal_model(model: &UniversalModel, name: impl Into<String>) -> 
             Location::Unknown,
         );
     }
+    if model.profiles.contains(ProfileFlag::Parametric) || !model.param_spec.is_empty() {
+        module.envelope.degradations.push(
+            "from_universal_model",
+            ApproximationKind::Incomplete,
+            "parametric UniPN model specifications are not represented in unipn-ir/1",
+            Location::Unknown,
+        );
+    }
 
     module
 }
@@ -618,6 +675,9 @@ pub fn export_external(
         )]
     })?;
     let mut degradations = DegradationReport::empty();
+    if matches!(format, ExternalFormat::UnipnJson) || raw_deg.entries.is_empty() {
+        merge_unipn_degradations(&mut degradations, &model.degradations, Location::Unknown);
+    }
     merge_unipn_degradations(&mut degradations, &raw_deg, Location::Unknown);
     Ok(ExternalExport {
         format,
@@ -644,6 +704,9 @@ pub fn import_external(
     let fallback_name = format!("imported_{}", format.as_str());
     let mut module = from_universal_model(&model, net_name.unwrap_or(&fallback_name));
     let mut degradations = DegradationReport::empty();
+    if matches!(format, ExternalFormat::UnipnJson) || raw_deg.entries.is_empty() {
+        merge_unipn_degradations(&mut degradations, &model.degradations, Location::Unknown);
+    }
     merge_unipn_degradations(&mut degradations, &raw_deg, Location::Unknown);
     let prior = std::mem::take(&mut module.envelope.degradations);
     degradations.merge(prior);
@@ -678,7 +741,7 @@ fn map_place_role_to_unipn(role: PlaceRole) -> PlaceRoleTag {
         PlaceRole::Wait | PlaceRole::Reacquire => {
             PlaceRoleTag::Control(unipn::ControlSub::BasicBlock)
         }
-        PlaceRole::Data => PlaceRoleTag::Generic,
+        PlaceRole::Data => PlaceRoleTag::Resource,
     }
 }
 

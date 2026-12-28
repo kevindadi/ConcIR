@@ -12,8 +12,9 @@ use crate::universal::{export_external, import_external, ExternalFormat};
 
 /// Lower any multi-profile [`PnModule`] down to pure `Profile::Pt`.
 ///
-/// Every stripped guard, update, variable, time window, or broadcast arc is explicitly
-/// recorded as [`ApproximationKind::OverApprox`] inside `envelope.degradations`.
+/// Every stripped guard, update, variable, or time window is recorded as
+/// [`ApproximationKind::OverApprox`]; stripped broadcast arcs are recorded as
+/// [`ApproximationKind::Incomplete`] because weight-1 arcs neither over- nor under-approximate them.
 pub fn strip_to_pt_profile(net: &PnModule) -> PnModule {
     let mut out = net.clone();
     out.schema = UNIPN_IR_SCHEMA.to_string();
@@ -79,9 +80,9 @@ pub fn strip_to_pt_profile(net: &PnModule) -> PnModule {
             ArcDir::BroadcastIn | ArcDir::BroadcastOut => {
                 out.envelope.degradations.push(
                     "strip_to_pt_profile",
-                    ApproximationKind::OverApprox,
+                    ApproximationKind::Incomplete,
                     format!(
-                        "approximated broadcast arc (place {} <-> transition {}) as plain weight-1 arc",
+                        "replaced broadcast arc (place {} <-> transition {}) with plain weight-1 arc (neither over- nor under-approximating)",
                         arc.place, arc.transition
                     ),
                     Location::Unknown,
@@ -192,11 +193,10 @@ pub fn export_dot(net: &PnModule) -> String {
 /// Export a [`PnModule`] to ISO/IEC 15909 P/T PNML XML via `unipn::PnmlCodec`
 /// plus its explicit [`DegradationReport`].
 pub fn export_pnml(net: &PnModule) -> (String, DegradationReport) {
-    let pt = strip_to_pt_profile(net);
-    match export_external(&pt, ExternalFormat::Pnml) {
+    match export_external(net, ExternalFormat::Pnml) {
         Ok(exported) => (exported.content, exported.degradations),
         Err(diags) => {
-            let mut report = pt.envelope.degradations;
+            let mut report = net.envelope.degradations.clone();
             let detail = diags
                 .into_iter()
                 .map(|d| d.message)
